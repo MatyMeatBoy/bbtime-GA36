@@ -4,6 +4,7 @@
 H=/home/player/ports/bbtime-test
 cd "$H" || exit 1
 echo "carga inicio: $(cat /proc/loadavg)"
+ps -o pid,user,args 2>/dev/null | grep -v "\[" | tail -n 25
 [ -f bbtime.new ] && mv bbtime.new bbtime && chmod +x bbtime
 cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null
 export XDG_CONFIG_HOME="$H/user/config" XDG_DATA_HOME="$H/user/data" XDG_STATE_HOME="$H/user/state"

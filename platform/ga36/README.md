@@ -23,12 +23,13 @@ El ZIP no lleva datos del juego. Registro de la última ejecución: `ports/bbtim
 
 | Pieza | Qué |
 | --- | --- |
-| `engine/render/src/renderer_gles2.cpp` | El `Renderer` de GL 3.3 reescrito para **OpenGL ES 2.0**: sin VAO, sin sampler objects, sin `glDrawElementsBaseVertex` (atributos re-apuntados por malla, índices de 16 bits relativos), GLSL ES 1.00 con un programa por combinación de modo (aditivo/ABR, gamma PC, niebla, alpha test) en vez de ramas por uniform, NPOT con reescalado si falta `GL_OES_texture_npot` |
+| `engine/render/src/renderer_gles2.cpp` | El `Renderer` de GL 3.3 reescrito para **OpenGL ES 2.0**: sin VAO, sin sampler objects, sin `glDrawElementsBaseVertex` (índices absolutos de 32 bits, `GL_OES_element_index_uint`), GLSL ES 1.00 con un programa por combinación de modo (aditivo/ABR, niebla, alpha test, clamp UV) en vez de ramas por uniform. La gamma PC (0,833), el realce ABR3 y la luma ABR2 se **hornean por texel en la CPU** al cargar la escena (la Mali-400 no tiene `pow` barato en mediump). Dibujos seguidos con el mismo estado se **unen en un solo `glDrawElements`** (en orden, sin reordenar transparencias) y los uniforms solo se envían si cambian. NPOT con reescalado si falta `GL_OES_texture_npot` |
 | `-DBBTIME_GA36=ON` | Solo el juego: GLES2, sin Vulkan, sin launcher Qt, sin tests |
-| `apps/bbtime/main.cpp` | En la GA36 y Original Fidelity no se redibuja si no hubo tick nuevo (30 cuadros/s como el exe, la mitad de GPU); overlay de diagnóstico apagado (`BBTIME_OVERLAY=1`) |
+| `apps/bbtime/main.cpp` | En la GA36 y Original Fidelity no se redibuja si no hubo tick nuevo (30 cuadros/s como el exe; `BBTIME_EVERY_FRAME=1` mide capacidad); overlay apagado (`BBTIME_OVERLAY=1`); **SELECT+START 1 s = salir**; `BBTIME_PROFILE=1` imprime tiempos por fase cada 2 s |
+| `engine/core/src/actor.cpp` | El posado de personajes reutiliza los vectores de vértices/índices del cuadro anterior (`bb::recycleMeshes`) en vez de cientos de `malloc` por cuadro |
 | `setup-chroot.sh` | Chroot Debian trixie en WSL con `g++-14-arm-linux-gnueabihf` (el motor es C++26: `std::print`) |
-| `build.sh` | Compila y prepara `out/stage`: binario + **cargador y libs propios** en `libarmhf/` (glibc 2.41, libstdc++ 14, OpenAL Soft, FreeType, SDL 3.4.18 KMSDRM de ReKHCoM). EGL/GLES2/GBM/DRM/ALSA salen del firmware (Mesa Lima) |
-| `launch.sh` | XDG dentro del port, mapeo de mando del firmware, `SDL_VIDEODRIVER=kmsdrm`, OpenAL→ALSA, cargador privado solo para el proceso (`--library-path`, sin exportar `LD_LIBRARY_PATH`) |
+| `build.sh` | Compila y prepara `out/stage`: binario + OpenAL Soft en `libarmhf/` y libs de respaldo (libstdc++ 14, FreeType, SDL 3.4.18 de ReKHCoM) en `libarmhf/compat/`. goodluckOS es **más nuevo** que el sysroot (glibc 2.43, Mesa 26.1.8, SDL 3.4.12, libstdc++ GCC 15): se usa el cargador y las libs del firmware primero (si no, `libgallium` pide `GLIBC_2.43`) |
+| `launch.sh` | XDG dentro del port, mapeo de mando del firmware, `SDL_VIDEODRIVER=kmsdrm`, OpenAL→ALSA, `/lib/ld-linux-armhf.so.3 --library-path` solo para el proceso (sin exportar `LD_LIBRARY_PATH`); primer arranque: idioma desde `config.pc`, importación de partidas, entrada en `gamelist.xml` (con copia `.antes-bbtime.bak`) |
 | `qemu-smoke.sh` | ARMv7 en QEMU con Mesa llvmpipe (GLES2) y video offscreen: capturas de nivel/menú sin consola |
 | `usb/prueba*.sh` | Trabajos de USBdiag (cola de la GA36, ver ClonDiClon `docs/usbdiag.md`) |
 
@@ -60,9 +61,22 @@ Ideas que se acomodan mejor en la R36S que en la GA36 (anotadas para el futuro):
 - Fragment shader `highp`: niebla y `vDist` sin la cuantización de mediump.
 - 1 GiB permite precargar el banco de sonido / pistas completas sin tirones de microSD.
 
-## Pendiente / medir en placa
+## Medido en la GA36 (rc3, USBdiag `usb/prueba2.sh`, schedutil 1,2 GHz)
 
-- FPS real en L01A, hub LS01 y el título en la GA36 (USBdiag `usb/prueba1.sh`).
-- Si Lima no ofrece `GL_OES_texture_npot`, el reescalado de texturas NPOT cuesta memoria: medir.
+ms por cuadro dibujado (CPU `draw` = posado + envío GL; `present` = espera de swap/GPU). "Capacidad" = `BBTIME_EVERY_FRAME=1`.
+
+| Escena | fps (ritmo original 30) | draw | pose | present | llamadas GL | capacidad |
+| --- | --- | --- | --- | --- | --- | --- |
+| L01A | 30,0 fijo | 12,6 | 2,3 | 3,5 | ~245 | ~52 fps |
+| Hub LS01 | 30,0 fijo | 16,4 | 2,8 | 4,1 | ~280 (de ~515) | ~40 fps |
+| Título | 30,0 fijo | 9,1 | 2,4 | 2,5 | ~145 | — |
+
+Antes (rc1 sin hornear ni lotes): L01A 27,4 ms, título 36 ms; rc2: LS01 27–29 fps con ~530 llamadas. El cuello era el
+coste del driver por llamada, no la Mali. Quedan picos sueltos de ~40 ms (`worst`) en cargas/streaming de pistas.
+
+## Pendiente
+
+- Lima sí ofrece `npot` y `uint32 indices` en goodluckOS 0.1: el reescalado NPOT queda solo como respaldo.
+- R36S: el binario aarch64 (`platform/r36s/build.sh`) pide glibc 2.41; dArkOS/ArkOS traen glibc más vieja, así que habrá que empaquetar cargador + libc propios (como hacía la rc0 de la GA36) y probarlo.
 - Si el panel arranca a 55 Hz, el ritmo de 30 ticks no encaja: adoptar el modo KMS a 59,73 Hz de ShiningSource.
 - Mapeo de botones del mando de la GA36 contra el layout PS1 (✕ ○ □ △ L1 R1 L2 R2) del juego.
