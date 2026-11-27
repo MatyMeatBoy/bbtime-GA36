@@ -39,6 +39,10 @@ if [ ! -f "$ini" ]; then
     fi
     echo "settings.ini creado (lit_language=${lang:-0})"
 fi
+# Installs from rc1-rc3: add the extras keys they lack (menu: hold SELECT 2 s).
+for kv in "smooth = true" "far_draw = false" "stick_camera = false" "camera_invert = false" "jump_buffer = 0" "title_logo = 100" "push_r = 0" "fps_cap = 60"; do
+    grep -q "^${kv%% *} " "$ini" || echo "$kv" >> "$ini"
+done
 
 # EmulationStation (ClonDiClon) entry: description + the game's own title picture, added once to gamelist.xml.
 es=/home/player/.local/clondiclon/ports
@@ -77,7 +81,7 @@ printf '\033[?25l' >/dev/tty1 2>/dev/null || true
 # only fills in what an older firmware lacks. Only for this process (an exported LD_LIBRARY_PATH breaks dmesg).
 libs="/usr/lib:/lib:$here/libarmhf:$here/libarmhf/compat"
 /lib/ld-linux-armhf.so.3 --library-path "$libs" "$here/bbtime" \
-    --game lit --menu --fidelity original --width 640 --height 480 --fullscreen $import "$@"
+    --game lit --menu --width 640 --height 480 --fullscreen $import "$@"
 rc=$?
 printf '\033[?25h' >/dev/tty1 2>/dev/null || true
 echo "exit $rc"

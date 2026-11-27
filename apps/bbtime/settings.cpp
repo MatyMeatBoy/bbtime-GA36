@@ -98,6 +98,9 @@ Settings parseSettings(std::string_view text, std::vector<std::string>* warnings
         else if (key == "jump_buffer") ok = number(v, s.jumpBuffer, 0, 8);
         else if (key == "hud_edges") ok = boolean(v, s.hudEdges);
         else if (key == "haze") ok = number(v, s.haze, 0, 100);
+        else if (key == "smooth") ok = boolean(v, s.smooth);
+        else if (key == "far_draw") ok = boolean(v, s.farDraw);
+        else if (key == "fps_cap") ok = number(v, s.fpsCap, 20, 240);
         else if (key == "title_logo") ok = number(v, s.titleLogo, 50, 100);
         else if (key == "push_r") ok = number(v, s.pushR, 0, 120);
         else if (key == "music_volume") ok = number(v, s.musicVolume, 0, 100);
@@ -168,6 +171,9 @@ std::string formatSettings(const Settings& s) {
     kv("jump_buffer", s.jumpBuffer);
     kv("hud_edges", s.hudEdges ? "true" : "false");
     kv("haze", s.haze);
+    kv("smooth", s.smooth ? "true" : "false");
+    kv("far_draw", s.farDraw ? "true" : "false");
+    kv("fps_cap", s.fpsCap);
     kv("title_logo", s.titleLogo);
     kv("push_r", s.pushR);
     kv("music_volume", s.musicVolume);

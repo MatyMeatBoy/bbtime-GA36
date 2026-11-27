@@ -386,6 +386,19 @@ struct App {
     SDL_Gamepad* pad2 = nullptr;          // TB player 2
     double frameTime = 1.0 / 60.0;
     float alpha = 0.0f;
+    // BBTIME_SMOOTH=1: Original Fidelity in every respect except that the camera, roots and poses are interpolated
+    // between the 30 Hz ticks and a frame is drawn every refresh (the Enhanced lerp alone; GA36 / R36S option).
+    bool smooth = false;     // GA36: settings.ini smooth (BBTIME_SMOOTH=0/1 overrides)
+    uint64_t lastDrawn = 0;  // SDL ns of the last drawn frame (FPS counter, fps_cap)
+    bool menuOpen = false;   // GA36 extras menu (SELECT held 2 s): the simulation is paused while it is up
+    int exSel = 0;
+#ifdef BBTIME_GA36
+    static constexpr bool kExtrasApart = true;   // every Enhanced extra has its own toggle over Original Fidelity
+#else
+    static constexpr bool kExtrasApart = false;  // desktop: the extras come with Enhanced, as upstream
+#endif
+    // An Enhanced extra: on GA36 its own toggle, elsewhere Enhanced fidelity.
+    bool ex(bool own) const { return kExtrasApart ? own : s.fidelity == Fidelity::Enhanced; }
     float frameDt = 0.0f;                 // seconds this frame advances (one tick under --autoplay lockstep): water waves
     std::vector<bb::render::WaterBody> waterBodies;  // Enhanced water: characters / objects that wade or splash
     uint32_t simTick = 0;                 // 30 Hz ticks since start (texture animation clock)
@@ -946,6 +959,7 @@ struct App {
             }
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            if (menuOpen) { exButton(e.gbutton.button); break; }
             if (screen == Screen::Level && (play || tbPlay)) { // every other button is a game button (play.cpp)
                 if (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) menu(Action::Back);
                 break;
@@ -1035,7 +1049,7 @@ struct App {
                     in = bbtime::readPad(keys, pad);
                     // Enhanced right-stick camera (radial 12 % dead zone, full at 90 %, t^1.5 like BBLIT-Remaster):
                     // stick right turns the camera like R2 (camera right), camera_invert swaps it.
-                    if (pad && s.fidelity == Fidelity::Enhanced && args.cfg.stickCamera) {
+                    if (pad && ex(true) && args.cfg.stickCamera) {
                         const float x = float(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX)) / 32767.0f;
                         const float t = std::clamp((std::abs(x) - 0.12f) / (0.9f - 0.12f), 0.0f, 1.0f);
                         if (t > 0.0f)
@@ -1063,7 +1077,7 @@ struct App {
                 if (!play) return;
             }
             play->world.viewHalfX = std::max(400.0 * viewTan()[0], 256.0);
-            play->world.jumpBuffer = s.fidelity == Fidelity::Enhanced ? uint8_t(args.cfg.jumpBuffer) : 0;  // lit_world.h
+            play->world.jumpBuffer = ex(true) ? uint8_t(args.cfg.jumpBuffer) : 0;  // lit_world.h
             if (litEnter) {  // 0x4065e0 after the load: the second unrendered tick (counter 5; loadUpdate stood for the
                 litEnter = false;  // load pass and counter 3), update 1 of the fade in, then tick + draw (counter 7)
                 primeLitZones(), litPoke(play->world), play->tick(input());
@@ -1407,7 +1421,7 @@ struct App {
                 break;
             }
             // Original Fidelity: no interpolation (the exe renders the tick's state); Enhanced: lerp between ticks.
-            const bool lerp = s.fidelity == Fidelity::Enhanced;
+            const bool lerp = ex(smooth), enhanced = s.fidelity == Fidelity::Enhanced;
             bb::render::Camera c = cam;
             if (!freeCamera()) {
                 c = play ? play->camera(alpha, lerp) : tbPlay->camera(alpha, lerp);
@@ -1420,7 +1434,7 @@ struct App {
             // Enhanced ground haze (BBLIT-Remaster [level4/5/7/8] haze=100): L01A, L01B, L01D1, L01D2 hide where the
             // distant cliffs end; its top 800 above Bugs' feet (haze_depth -800), eased after him (tau 1.5 s).
             s.haze = 0.0f;
-            if (play && lerp && (litLevel == 4 || litLevel == 5 || litLevel == 7 || litLevel == 8) && args.cfg.haze > 0) {
+            if (play && enhanced && (litLevel == 4 || litLevel == 5 || litLevel == 7 || litLevel == 8) && args.cfg.haze > 0) {
                 const float top = -float(play->view(alpha, true).player.y) + 800.0f;
                 hazeTop = hazeFresh ? top : hazeTop + (top - hazeTop) * std::min(1.0f, frameDt / 1.5f);
                 hazeFresh = false;
@@ -1437,7 +1451,7 @@ struct App {
             static const bool allZones = std::getenv("BBTIME_LIT_ALL_ZONES");
             if (play && !freeCamera() && !allZones)
                 r.setZoneView({play->world.camZone, play->world.p.zone, (play->world.cam.flags & 0x300) != 0, play->world.zoneMessages,
-                               uint8_t(lerp && !s.frame43 ? 2 : 0)});  // Enhanced: BBLIT-Remaster room_depth 3
+                               uint8_t(ex(args.cfg.farDraw) && !s.frame43 ? 2 : 0)});  // Enhanced: BBLIT-Remaster room_depth 3
             else
                 r.setZoneView({});
             {  // Texture links (LiT 0x4e5e80 aliases, TB class-2 link entities): the world's record, else the clock
@@ -1477,6 +1491,97 @@ struct App {
         }
         }
         if (overlay) drawOverlay();
+        if (menuOpen) drawExtrasMenu();
+    }
+
+    // GA36 extras menu: Original Fidelity plus the upstream / BBLIT-Remaster improvements, one by one. Kept in
+    // settings.ini. SELECT held 2 s opens it; D-pad moves / changes, A changes, B / SELECT / START close.
+    static constexpr int kExItems = 10;
+    std::string exValue(int i) const {
+        const auto yn = [](bool b) { return std::string(b ? "SI" : "NO"); };
+        switch (i) {
+        case 0: return s.fidelity == Fidelity::Enhanced ? "MEJORADA" : "ORIGINAL";
+        case 1: return yn(smooth);
+        case 2: return !args.cfg.stickCamera ? "NO" : args.cfg.cameraInvert ? "INVERTIDA" : "SI";
+        case 3: return args.cfg.jumpBuffer ? std::format("{} TICKS", args.cfg.jumpBuffer) : "NO";
+        case 4: return yn(args.cfg.farDraw);
+        case 5: return yn(args.cfg.titleLogo < 100);
+        case 6: return yn(args.cfg.pushR > 0);
+        case 7: return yn(overlay);
+        case 8: return std::format("{} FPS", args.cfg.fpsCap);
+        default: return "";
+        }
+    }
+    void exChange(int dir) {
+        switch (exSel) {
+        case 0: s.fidelity = s.fidelity == Fidelity::Enhanced ? Fidelity::Original : Fidelity::Enhanced; break;
+        case 1: smooth = !smooth; break;
+        case 2: {
+            const int v = ((args.cfg.stickCamera ? 1 + args.cfg.cameraInvert : 0) + 3 + dir) % 3;
+            args.cfg.stickCamera = v != 0, args.cfg.cameraInvert = v == 2;
+            break;
+        }
+        case 3: args.cfg.jumpBuffer = (args.cfg.jumpBuffer / 2 * 2 + 10 + 2 * dir) % 10; break;
+        case 4: args.cfg.farDraw = !args.cfg.farDraw; break;
+        case 5: args.cfg.titleLogo = args.cfg.titleLogo < 100 ? 100 : 85; break;
+        case 6: args.cfg.pushR = args.cfg.pushR > 0 ? 0 : 50; break;
+        case 7: overlay = !overlay; return;
+        case 8: {
+            static constexpr int caps[] = {30, 40, 45, 50, 60};
+            int k = 0;
+            while (k < 4 && caps[k] < args.cfg.fpsCap) ++k;
+            args.cfg.fpsCap = caps[(k + 5 + dir) % 5];
+            break;
+        }
+        case 9: running = false; return;
+        }
+        bbtime::Settings st = bbtime::loadSettings();
+        st.fidelity = s.fidelity == Fidelity::Enhanced ? "enhanced" : "original";
+        st.smooth = smooth, st.stickCamera = args.cfg.stickCamera, st.cameraInvert = args.cfg.cameraInvert;
+        st.jumpBuffer = args.cfg.jumpBuffer, st.farDraw = args.cfg.farDraw, st.titleLogo = args.cfg.titleLogo;
+        st.pushR = args.cfg.pushR, st.fpsCap = args.cfg.fpsCap;
+        if (const std::string err = bbtime::saveSettings(st); !err.empty()) std::println(stderr, "bbtime: {}", err);
+    }
+    void exButton(uint8_t b) {
+        switch (b) {
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: exSel = (exSel + kExItems - 1) % kExItems; break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: exSel = (exSel + 1) % kExItems; break;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: exChange(-1); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: case SDL_GAMEPAD_BUTTON_SOUTH: exChange(1); break;
+        case SDL_GAMEPAD_BUTTON_EAST: case SDL_GAMEPAD_BUTTON_BACK: case SDL_GAMEPAD_BUTTON_START: menuOpen = false; break;
+        default: break;
+        }
+    }
+    void drawExtrasMenu() {
+        static const char* const names[kExItems] = {"IMAGEN", "60 FPS SUAVE", "CAMARA STICK DERECHO", "AYUDA DE SALTO",
+                                                    "DISTANCIA AMPLIADA", "LOGO DEL TITULO DELANTE",
+                                                    "BUGS FUERA DE LA PIEDRA", "CONTADOR FPS", "LIMITE DE FPS (SUAVE)",
+                                                    "SALIR DEL JUEGO"};
+        static const char* const help[kExItems] = {
+            "ORIGINAL = PC 1999. MEJORADA = COLOR, FILTRO Y FOV DE BBTIME",
+            "INTERPOLA ENTRE LOS 30 TICKS: UN CUADRO POR REFRESCO",
+            "GIRA LA CAMARA CON EL STICK DERECHO (COMO L2/R2)",
+            "GUARDA EL SALTO PULSADO JUSTO ANTES DE CAER",
+            "MAS SALAS Y OBJETOS LEJANOS, CIELO DE FONDO (MAS LENTO)",
+            "EL LOGO NO QUEDA CORTADO POR LA ZANAHORIA",
+            "BUGS NO SE HUNDE EN LAS PIEDRAS QUE EMPUJA",
+            "FPS Y DATOS DEL RENDER ARRIBA A LA IZQUIERDA",
+            "TOPE DE CUADROS CON 60 FPS SUAVE: PAREJO MEJOR QUE IRREGULAR",
+            "VUELVE A EMULATIONSTATION"};
+        const int sc = std::max(1, r.height() / 240);
+        const float W = float(r.width()), H = float(r.height()), lh = float(11 * sc), x0 = W * 0.08f, y0 = H * 0.16f;
+        static constexpr uint8_t kShade[4] = {0, 0, 24, 210}, kBar[4] = {200, 110, 0, 255}, kText[4] = {255, 255, 255, 255},
+                                 kDim[4] = {170, 170, 190, 255}, kVal[4] = {255, 220, 60, 255};
+        r.drawRect(W * 0.04f, H * 0.06f, W * 0.92f, H * 0.88f, kShade);
+        r.drawText(x0, H * 0.09f, sc, "OPCIONES   B / SELECT CIERRA", kVal);
+        for (int i = 0; i < kExItems; ++i) {
+            const float y = y0 + lh * float(i) * 1.5f;
+            if (i == exSel) r.drawRect(x0 - float(4 * sc), y - float(2 * sc), W * 0.84f + float(8 * sc), lh + float(2 * sc), kBar);
+            r.drawText(x0, y, sc, names[i], i == exSel ? kText : kDim);
+            const std::string v = exValue(i);
+            r.drawText(W * 0.92f - float(v.size() * 8 * sc), y, sc, v, i == exSel ? kText : kVal);
+        }
+        r.drawText(x0, H * 0.86f, std::max(1, sc - 1), help[exSel], kDim);
     }
 
     // Draw distance. LiT 0x40cc80: an object drawn with far value `far` fogs out at D = min(0xFFFF, 4·far +
@@ -1541,7 +1646,7 @@ struct App {
             bb::poseActor(scene.actorModels[a.model], actorAnim[i], a.pos, a.rot, a.scale, actorMeshes);
         }
         // Enhanced draw distance: entities unlisted only by their activation range are drawn too (frozen, not ticked).
-        const bool farDraw = s.fidelity == Fidelity::Enhanced && !s.frame43;
+        const bool farDraw = ex(args.cfg.farDraw) && !s.frame43;
         if (tbPlay) {  // listed entities in view (0x465130 skips +0x24 & 4: frustum / zone out, kept listed by 0x10 /
                        // 0x40; the shadow pass 0x464480 draws from the list too, I), not removed
             // Class 0 (0x450890) never animates: its model instance draws the static mesh under the entity matrix
@@ -1630,7 +1735,7 @@ struct App {
                             for (bb::Vertex& v : actorMeshes[k].vertices) v.pos[0] += d.x, v.pos[1] += d.y, v.pos[2] += d.z;
                 if (a.type == 1)  // Bugs: PC blended layer 2 (0x44ca11)
                     for (size_t k = first; k < actorMeshes.size(); ++k) actorMeshes[k].late = true;
-                if (a.type == 9 && lerp)  // Enhanced: the sky (behaviour 9, follows the eye) is the background layer, drawn
+                if (a.type == 9 && ex(args.cfg.farDraw))  // Enhanced: the sky (behaviour 9, follows the eye) is the background layer, drawn
                     for (size_t k = first; k < actorMeshes.size(); ++k) actorMeshes[k].background = true;  // first; fog fades into it
                 if (const uint32_t u = scene.litFogUnit)
                     for (size_t k = first; k < actorMeshes.size(); ++k) actorMeshes[k].fogEnd = litFog(u, litFar(&a, u));
@@ -1645,7 +1750,7 @@ struct App {
                 // position. TITLE logo (template entity 20, z -2160..-2120): drawn at title_logo % of its depth toward the
                 // eye (same screen place), ahead of the time machine's carrot (to -2062), which cut through it. Not while
                 // the menu's slot panel (entity 1269, z -2000) is up: it covers the logo there, as in the exe.
-                if (lerp && litLevel == 0 && a.entityId == 20 && args.cfg.titleLogo < 100 &&
+                if (ex(true) && litLevel == 0 && a.entityId == 20 && args.cfg.titleLogo < 100 &&
                     std::ranges::none_of(play->world.actors, [](const bb::game::LitActor& o) { return o.entityId == 1269 && !o.dead; })) {
                     const float k = float(args.cfg.titleLogo) / 100.0f;
                     moved([&](bb::Vertex& v) {
@@ -1654,7 +1759,7 @@ struct App {
                 }
                 // A pushable stone (type 5) holds Bugs 170 from its centre on one side and 240 on the other, so he sinks
                 // ~65 into it (on the PS1 too): drawn moved out of his push_r cylinder along the shallower axis, <= 120.
-                if (lerp && a.type == 5 && args.cfg.pushR > 0) {
+                if (ex(true) && a.type == 5 && args.cfg.pushR > 0) {
                     glm::vec3 lo(1e9f), hi(-1e9f);
                     moved([&](bb::Vertex& v) {
                         lo = glm::min(lo, glm::vec3(v.pos[0], v.pos[1], v.pos[2])), hi = glm::max(hi, glm::vec3(v.pos[0], v.pos[1], v.pos[2]));
@@ -2141,6 +2246,8 @@ int run(const std::optional<Args>& args) {
         App<R> app;
         app.args = *args;
         app.s.fidelity = args->fidelity;
+        app.smooth = args->cfg.smooth;
+        if (const char* e = std::getenv("BBTIME_SMOOTH"); e && *e) app.smooth = *e == '1';
         app.overlay = !args->noHud;
         app.fullscreen = args->fullscreen;
         bb::render::WindowConfig wc;
@@ -2261,12 +2368,24 @@ int run(const std::optional<Args>& args) {
                 if (!held) heldSince = 0;
                 else if (!heldSince) heldSince = t;
                 else if (t - heldSince > 1'000'000'000ull) app.running = false;
+                // Extras menu: SELECT alone held 2 s (re-armed once it is released).
+                static uint64_t selSince = 0;
+                static bool selUsed = false;
+                const bool sel = app.pad && SDL_GetGamepadButton(app.pad, SDL_GAMEPAD_BUTTON_BACK) &&
+                                 !SDL_GetGamepadButton(app.pad, SDL_GAMEPAD_BUTTON_START);
+                if (!sel) selSince = 0, selUsed = false;
+                else if (!selSince) selSince = t;
+                else if (!selUsed && t - selSince > 2'000'000'000ull) app.menuOpen = !app.menuOpen, selUsed = true;
             }
 #endif
+            if (app.ex(app.smooth) && !app.menuOpen && app.lastDrawn && app.args.cfg.fpsCap < 60 && args->screenshot.empty()) {
+                // fps_cap: wait until 1/cap after the last drawn frame, then tick + interpolate for that moment.
+                const double need = 1.0 / double(app.args.cfg.fpsCap) - double(SDL_GetTicksNS() - app.lastDrawn) * 1e-9 - 0.0015;
+                if (need > 0.0) SDL_DelayNS(uint64_t(need * 1e9));
+            }
             const uint64_t now = SDL_GetTicksNS();
             const double dt = double(now - last) * 1e-9;
             last = now;
-            app.frameTime += (dt - app.frameTime) * 0.05;
             if (app.autoplayAt < args->autoplay.size() || app.autoplay2At < args->autoplay2.size()) {  // lockstep: 1 tick
                 app.tick(float(step.dt));
                 app.frameDt = float(step.dt);
@@ -2277,24 +2396,30 @@ int run(const std::optional<Args>& args) {
                 }
                 app.alpha = 1.0f, app.motion.sub = app.motion.steps;
             } else {
-                const int n = step.advance(dt);
+                const int n = app.menuOpen ? (step.advance(dt), 0) : step.advance(dt);  // extras menu: paused
                 const uint64_t tickT0 = SDL_GetTicksNS();
                 for (int k = n; k > 0; --k) app.tick(float(step.dt));
                 prof.tick += SDL_GetTicksNS() - tickT0;
                 prof.ticks += uint64_t(n);
-                app.alpha = step.alpha();
+                if (!app.menuOpen) app.alpha = step.alpha();
                 app.frameDt = float(std::min(dt, 0.25));
 #ifdef BBTIME_GA36
                 // Original Fidelity draws the tick's state (no interpolation), so a frame without a new tick would only
                 // repeat the last one: skip it and wait for the next tick. 30 drawn frames per second like bugs.exe,
                 // half the GPU work at the panel's 59.7 Hz. BBTIME_EVERY_FRAME=1 draws every refresh again.
                 static const bool everyFrame = [] { const char* e = std::getenv("BBTIME_EVERY_FRAME"); return e && *e == '1'; }();
-                if (n == 0 && frame > 0 && !everyFrame && app.s.fidelity == Fidelity::Original && args->screenshot.empty()) {
+                if (n == 0 && frame > 0 && !everyFrame && !app.menuOpen && !app.ex(app.smooth) && app.s.fidelity == Fidelity::Original && args->screenshot.empty()) {
                     const double wait = step.dt - step.acc;
-                    if (wait > 0.002) SDL_DelayNS(uint64_t((wait - 0.001) * 1e9));
+                    if (wait > 0.0) SDL_DelayNS(uint64_t(wait * 1e9));  // sleep to the tick (no spinning)
                     continue;
                 }
 #endif
+            }
+            {  // FPS of drawn frames (the GA36 skipped iterations are not frames)
+                const uint64_t t = SDL_GetTicksNS();
+                const double fdt = app.lastDrawn ? double(t - app.lastDrawn) * 1e-9 : dt;
+                app.lastDrawn = t;
+                app.frameTime += (fdt - app.frameTime) * 0.05;
             }
             if (app.screen == Screen::Main && app.mainSel < 2) musicIdx = app.mainSel; // highlighted game
             else if (app.screen == Screen::Game) musicIdx = app.gameIdx;

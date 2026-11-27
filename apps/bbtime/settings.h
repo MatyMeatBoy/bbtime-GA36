@@ -57,6 +57,11 @@ struct Settings {
     // title_logo = % of its depth the TITLE logo is drawn at (keeps it in front of the machine's carrot; 100 = as the
     // exe); push_r = Bugs' visual radius against a pushable stone (it is drawn moved out of him; 0 = off).
     int haze = 100;
+    // Handheld builds (GA36 / R36S): each Enhanced extra on its own over Original Fidelity (in-game menu, SELECT held
+    // 2 s). smooth = tick interpolation, a frame every refresh; far_draw = Enhanced draw distance (room depth 3,
+    // unlisted entities, sky as background layer).
+    bool smooth = true, farDraw = false;
+    int fpsCap = 60;  // with smooth: frames per second at most (30, 40, 45, 50, 60; vsync caps at the panel's rate)
     int titleLogo = 85;
     int pushR = 50;
     // music_volume = LiT config.pc +0x34 (pause menu steps: 0, 50..100 by 5; below 50 the exe starts no music), played
