@@ -526,18 +526,17 @@ void Renderer::appendMeshes(std::span<const Mesh> in, uint32_t vao, std::vector<
     for (const uint32_t oi : order) {
         const Mesh& m = in[oi];
         if (m.vertices.empty() || m.indices.empty()) continue;
-        glm::vec3 lo(m.vertices[0].pos[0], m.vertices[0].pos[1], m.vertices[0].pos[2]), hi = lo;
-        bool unitUv = true;
-        for (const Vertex& v : m.vertices) {
-            lo = glm::min(lo, glm::vec3(v.pos[0], v.pos[1], v.pos[2]));
-            hi = glm::max(hi, glm::vec3(v.pos[0], v.pos[1], v.pos[2]));
-            unitUv = unitUv && v.uv[0] >= -1e-4f && v.uv[0] <= 1.0001f && v.uv[1] >= -1e-4f && v.uv[1] <= 1.0001f;
-        }
+        // GpuMesh::center is not read by this renderer (no per-vertex bounds pass), and unitUv only for translucent
+        // meshes (drawScene's uvClamp): scanned for those alone, stopping at the first UV outside [0, 1].
+        const bool unitUv = m.blend != Blend::Opaque && m.blend != Blend::AlphaTest &&
+                            std::all_of(m.vertices.begin(), m.vertices.end(), [](const Vertex& v) {
+                                return v.uv[0] >= -1e-4f && v.uv[0] <= 1.0001f && v.uv[1] >= -1e-4f && v.uv[1] <= 1.0001f;
+                            });
         const bool texOk = m.texture >= 0 && size_t(m.texture) < sceneTextures_.size() && sceneTextures_[size_t(m.texture)];
         const bool animOk = m.textureAnim >= 0 && size_t(m.textureAnim) < texAnims_.size() && !texAnims_[size_t(m.textureAnim)].frames.empty();
         const uint32_t base = uint32_t(verts.size());
         out.push_back({texOk ? sceneTextures_[size_t(m.texture)] : white_, m.blend, m.twoSided, int32_t(base),
-                       uint32_t(idx.size()), uint32_t(m.indices.size()), (lo + hi) * 0.5f, vao,
+                       uint32_t(idx.size()), uint32_t(m.indices.size()), glm::vec3(0.0f), vao,
                        animOk ? m.textureAnim : -1, m.zone, m.late, m.background, m.farClip, m.fogEnd, triCentroids(m), unitUv});
         verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
         const size_t at = idx.size();
@@ -784,9 +783,14 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     {
         const uint64_t pf0 = SDL_GetTicksNS();
         if (!g.stream.empty()) {
+            // Same size every frame (grown by powers of two): Mesa's glBufferData DISCARD path swaps in a cached BO
+            // instead of a new resource (and lima index cache) each frame.
+            static size_t cap = 4096;
+            while (cap < g.stream.size()) cap *= 2;
+            g.stream.resize(cap, 0u);
             if (!g.streamIbo) glGenBuffers(1, &g.streamIbo);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, boundIbo = g.streamIbo);
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(g.stream.size() * sizeof(uint32_t)), g.stream.data(), GL_STREAM_DRAW);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(cap * sizeof(uint32_t)), g.stream.data(), GL_STREAM_DRAW);
         }
         for (const Cmd& cmd : cmds) exec(cmd);
         g.profFlush += SDL_GetTicksNS() - pf0;

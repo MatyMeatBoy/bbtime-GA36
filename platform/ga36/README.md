@@ -74,6 +74,19 @@ ms por cuadro dibujado (CPU `draw` = posado + envío GL; `present` = espera de s
 Antes (rc1 sin hornear ni lotes): L01A 27,4 ms, título 36 ms; rc2: LS01 27–29 fps con ~530 llamadas. El cuello era el
 coste del driver por llamada, no la Mali. Quedan picos sueltos de ~40 ms (`worst`) en cargas/streaming de pistas.
 
+## rc4: 60 fps suave y menú de opciones
+
+- **Menú interno**: mantener **SELECT 2 s** (pausa el juego). Cada mejora de bbtime / BBLIT-Remaster va por separado
+  sobre Original Fidelity: imagen Original/Mejorada, 60 fps suave (interpolación entre ticks), límite de FPS
+  (30/40/45/50/60), cámara con stick derecho, ayuda de salto, distancia ampliada, logo del título delante, Bugs fuera de
+  la piedra, contador FPS, salir. Se guarda en `settings.ini` (`smooth`, `fps_cap`, `far_draw`, ...).
+- Mallas opacas agrupadas por estado al cargar (L01A: 242 → 121 llamadas GL) y un solo `glBufferData` de índices por
+  cuadro; posado de actores más barato (pool acotado, `interpolatePose` sin doble mezcla).
+- Medido (suave, 60 Hz): L01A 59,7 fps, título 59,7 fps, hub LS01 ~45 fps (225 llamadas, ~39 µs de driver Lima cada
+  una). `mesa_glthread` y `MESA_NO_ERROR` no cambian nada en goodluckOS.
+- Siguiente para LS01: acotar el rango de vértices de los lotes fusionados, quitar el `glClear` de profundidad a mitad
+  de cuadro (rango de profundidad partido), menos cortes de lote por niebla.
+
 ## Pendiente
 
 - Lima sí ofrece `npot` y `uint32 indices` en goodluckOS 0.1: el reescalado NPOT queda solo como respaldo.

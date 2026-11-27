@@ -55,7 +55,8 @@ int findPart(const std::vector<TodPart>& parts, uint32_t id) {
 struct Work { M3 m; V3 t; };
 void workMatrices(const std::vector<TodPart>& parts, const Work& root, std::vector<Work>& out) {
     out.assign(parts.size(), {});
-    std::vector<uint8_t> state(parts.size(), 0);  // 0 todo, 1 in progress, 2 done
+    thread_local std::vector<uint8_t> state;  // 0 todo, 1 in progress, 2 done (reused: no allocation per call)
+    state.assign(parts.size(), 0);
     auto get = [&](auto&& self, size_t i) -> const Work& {
         if (state[i] == 2) return out[i];
         state[i] = 1;
@@ -72,11 +73,13 @@ void workMatrices(const std::vector<TodPart>& parts, const Work& root, std::vect
 }
 
 // 0x40a050 skips parts whose world matrix is zero (m00..m21 == 0 and the high byte of m22 == 0, Q12).
+// Same result as std::lround (half away from zero) without 9 libm calls per part: lround(y) == 0 <=> |y| < 0.5, and
+// 0 <= lround(y) < 256 <=> -0.5 < y < 255.5 (a NaN compares false and stays "zero", like lround's 0 for it on ARM).
 bool zeroMatrix(const M3& m) {
     for (int i = 0; i < 8; ++i)
-        if (std::lround(m[size_t(i)] * 4096.0f) != 0) return false;
-    const long m22 = std::lround(m[8] * 4096.0f);
-    return m22 >= 0 && m22 < 256;
+        if (std::fabs(m[size_t(i)] * 4096.0f) >= 0.5f) return false;
+    const float m22 = m[8] * 4096.0f;
+    return !(m22 <= -0.5f || m22 >= 255.5f);
 }
 
 bool drawn(const ActorModel& model, const TodPart& p, const Work& w) {
@@ -171,7 +174,8 @@ void applyTodFrame(AnimState& st, const Tod& tod, size_t frame) {
     st.attachPart = -1;  // 0x44e400 clears +0x68 per applied frame: only a frame with packet 10 has an attach point
     st.attachNew = true;
     // Packets address the k-th part of the list as it was at frame start; an empty list is searched by id.
-    std::vector<uint32_t> snap;
+    thread_local std::vector<uint32_t> snap;  // reused: no allocation per applied frame
+    snap.clear();
     for (size_t i = 0; i < parts.size(); ++i)
         if (!parts[i].dead) snap.push_back(uint32_t(i));
     for (uint32_t k = tod.frameStart[frame]; k < tod.frameStart[frame + 1]; ++k) {
@@ -393,20 +397,23 @@ AnimState blendPose(const AnimState& from, const AnimState& to, float t) {
 
 AnimState interpolatePose(const AnimState& prev, const AnimState& cur, float a) {
     a = std::clamp(a, 0.0f, 1.0f);
-    AnimState r = blendPose(prev, cur, a);  // code-posed parts, paused / finished / non-TOD clips: the tick's own motion
-    if (!cur.tod || (cur.flags & (0x100 | AnimPause)) || cur.parts.empty()) return r;
+    // Code-posed parts, paused / finished / non-TOD clips: the tick's own motion, blendPose(prev, cur, a). Below, each
+    // part is blended once with the weight it ends up with (not blended by a, then blended again and overwritten).
+    if (!cur.tod || (cur.flags & (0x100 | AnimPause)) || cur.parts.empty()) return blendPose(prev, cur, a);
     const float h = cur.ticksPerFrame ? float(cur.ticksPerFrame) : 256.0f;
     const float k = std::max(0.0f, h - 1.0f - float(cur.countdown));  // ticks this frame has shown before this one
     if (k == 0.0f && prev.tod == cur.tod) {  // the tick that applied it: the rest of the move from prev (same clip)
-        const AnimState f = blendPose(prev, cur, (h - 1.0f + a) / h);
-        for (size_t i = 0; i < r.parts.size(); ++i)
-            if (!(cur.parts[i].flags & 0x400)) r.parts[i] = f.parts[i];
+        const float t = (h - 1.0f + a) / h;
+        AnimState r = cur;
+        for (size_t i = 0; i < r.parts.size() && i < prev.parts.size(); ++i)
+            r.parts[i] = blendPart(prev.parts[i], cur.parts[i], (cur.parts[i].flags & 0x400) ? a : t);
         return r;
     }
     // Only while the clip really counts this frame down (the last tick showed it one count higher): a clip held without
     // ticking (stalled countdown, ARCA01 entities 87 / 88 / 257) would otherwise saw-tooth toward its next frame each tick.
-    if (prev.tod != cur.tod || prev.frame != cur.frame || prev.countdown != cur.countdown + 1) return r;
-    AnimState next = cur;  // the frame the next step applies (animTick's countdown-0 branch, without side effects)
+    if (prev.tod != cur.tod || prev.frame != cur.frame || prev.countdown != cur.countdown + 1) return blendPose(prev, cur, a);
+    thread_local AnimState next;  // the frame the next step applies (animTick's countdown-0 branch, without side effects)
+    next = cur;                   // copy-assigned: reuses the parts storage
     if (cur.frame == cur.last) {
         if (!(cur.flags & AnimOnce) && cur.tod->frames()) applyTodFrame(next, *cur.tod, 0);
     } else if (cur.skip) {
@@ -416,11 +423,15 @@ AnimState interpolatePose(const AnimState& prev, const AnimState& cur, float a) 
         applyTodFrame(next, *cur.tod, cur.next);
     }
     const float t = (k - 1.0f + a) / h;
-    for (size_t i = 0; i < r.parts.size() && i < next.parts.size(); ++i) {
-        const TodPart &c = cur.parts[i], &n = next.parts[i];
+    AnimState r = cur;
+    for (size_t i = 0; i < r.parts.size(); ++i) {
+        const TodPart& c = cur.parts[i];
+        const TodPart* n = i < next.parts.size() ? &next.parts[i] : nullptr;
         // Same part, same object and visibility in both frames (TB erases deleted parts: positions can shift).
-        if (!(c.flags & 0x400) && c.id == n.id && c.object == n.object && c.parent == n.parent && !((c.flags ^ n.flags) & 0x8006))
-            r.parts[i] = blendPart(c, n, t);
+        if (n && !(c.flags & 0x400) && c.id == n->id && c.object == n->object && c.parent == n->parent && !((c.flags ^ n->flags) & 0x8006))
+            r.parts[i] = blendPart(c, *n, t);
+        else if (i < prev.parts.size())  // otherwise as blendPose(prev, cur, a)
+            r.parts[i] = blendPart(prev.parts[i], c, a);
     }
     return r;
 }
@@ -455,6 +466,11 @@ std::vector<Mesh>& meshPool() {
 
 void recycleMeshes(std::vector<Mesh>& meshes) {
     std::vector<Mesh>& pool = meshPool();
+    // The caller's own meshes (sprites, sky copies, fx) come back here too, but only poseActor takes from the pool:
+    // unbounded, the leftover grew by those every drawn frame. Keep a bounded surplus (oldest at the front; poseActor
+    // pops from the back, so this frame's meshes are reused first).
+    constexpr size_t kSurplus = 256;
+    if (pool.size() > kSurplus) pool.erase(pool.begin() + std::ptrdiff_t(kSurplus), pool.end());
     for (Mesh& m : meshes) pool.push_back(std::move(m));
     meshes.clear();
 }
@@ -487,9 +503,16 @@ void poseActor(const ActorModel& model, const AnimState& st, std::array<int32_t,
             m.blend = am.mesh.blend;
             m.twoSided = am.mesh.twoSided;
             m.vertices.assign(am.mesh.vertices.begin(), am.mesh.vertices.end());
+            bool unwritten = false;
             for (size_t v = 0; v < m.vertices.size(); ++v) {
                 const V3& s = slots[am.slots[v]];
                 m.vertices[v].pos[0] = s[0], m.vertices[v].pos[1] = -s[1], m.vertices[v].pos[2] = -s[2];  // PS1 -> engine
+                unwritten |= std::isnan(s[0]);
+            }
+            if (!unwritten) {  // every vertex written (the usual case): every whole triangle is kept, in order
+                m.indices.assign(am.mesh.indices.begin(), am.mesh.indices.begin() + std::ptrdiff_t(am.mesh.indices.size() / 3 * 3));
+                if (m.indices.empty()) out.pop_back();
+                continue;
             }
             for (size_t t = 0; t + 2 < am.mesh.indices.size(); t += 3) {
                 const uint32_t* tri = &am.mesh.indices[t];

@@ -1614,8 +1614,13 @@ struct App {
     void poseActors(bool lerp, const bb::render::Camera& c) {
         const glm::vec3 eye = c.pos;
         // Enhanced: poses and roots between the last two ticks (play.h ActorPrev, bb::interpolatePose); Original: the tick's.
-        const auto shownPose = [&](const bb::AnimState* prev, const bb::AnimState& cur) {
-            return lerp && prev ? bb::interpolatePose(*prev, cur, alpha) : cur;
+        // By reference: the tick's pose is not copied (a parts vector per actor per frame); an interpolated one lives in
+        // `lerped` until the next call (each result is consumed by the poseActor call it is passed to).
+        bb::AnimState lerped;
+        const auto shownPose = [&](const bb::AnimState* prev, const bb::AnimState& cur) -> const bb::AnimState& {
+            if (!(lerp && prev)) return cur;
+            lerped = bb::interpolatePose(*prev, cur, alpha);
+            return lerped;
         };
         bb::recycleMeshes(actorMeshes);
         motion.marks.clear();
