@@ -856,7 +856,11 @@ bool Renderer::screenshot(const std::filesystem::path& path) {
     const size_t row = size_t(w_) * 3;
     if (path.extension() == ".png") {
         SDL_Surface* s = SDL_CreateSurfaceFrom(w_, h_, SDL_PIXELFORMAT_RGB24, flipped.data(), int(row));
+#if SDL_VERSION_ATLEAST(3, 4, 0)
         const bool ok = s && SDL_SavePNG(s, path.string().c_str());
+#else  // SDL 3.2 (Debian trixie, the R36S build): BMP under the .png name
+        const bool ok = s && SDL_SaveBMP(s, path.string().c_str());
+#endif
         if (!ok) std::println(stderr, "screenshot: {}", SDL_GetError());
         SDL_DestroySurface(s);
         return ok;

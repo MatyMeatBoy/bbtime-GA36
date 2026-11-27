@@ -2252,6 +2252,17 @@ int run(const std::optional<Args>& args) {
         while (app.running) {
             SDL_Event e;
             while (SDL_PollEvent(&e)) app.event(e);
+#ifdef BBTIME_GA36
+            {  // Handheld exit: SELECT + START held for one second (no keyboard for F4 / Esc).
+                static uint64_t heldSince = 0;
+                const bool held = app.pad && SDL_GetGamepadButton(app.pad, SDL_GAMEPAD_BUTTON_BACK) &&
+                                  SDL_GetGamepadButton(app.pad, SDL_GAMEPAD_BUTTON_START);
+                const uint64_t t = SDL_GetTicksNS();
+                if (!held) heldSince = 0;
+                else if (!heldSince) heldSince = t;
+                else if (t - heldSince > 1'000'000'000ull) app.running = false;
+            }
+#endif
             const uint64_t now = SDL_GetTicksNS();
             const double dt = double(now - last) * 1e-9;
             last = now;
