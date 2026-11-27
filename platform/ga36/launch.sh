@@ -14,12 +14,12 @@ log="$here/user/last-run.log"
 if [ "${BBTIME_CONSOLE:-0}" != 1 ]; then
     exec >"$log" 2>&1
 fi
-echo "bbtime GA36 launch $(date 2>/dev/null) pid $$"
+echo "bbtime GA36 launch pid $$"
 cat /proc/loadavg 2>/dev/null
 
 datas=""
 for d in "$here/lit/Datas" "$here/lit/datas" "$here/lit/DATAS"; do
-    [ -d "$d" ] && datas="$d" && break
+    [ -d "$d" ] && ls "$d"/[Bb][Zz][Ee] >/dev/null 2>&1 && datas="$d" && break
 done
 if [ -z "$datas" ]; then
     echo "Falta el juego: copia la carpeta del juego de PC (Bin, Bze, Track, Speeches) a $here/lit/Datas"
@@ -32,12 +32,27 @@ ini="$XDG_CONFIG_HOME/bbtime/settings.ini"
 if [ ! -f "$ini" ]; then
     cp "$here/settings-ga36.ini" "$ini"
     cfg=$(ls "$datas"/[Bb][Ii][Nn]/[Cc][Oo][Nn][Ff][Ii][Gg].[Pp][Cc] 2>/dev/null | head -n 1)
+    lang=""
     if [ -n "$cfg" ]; then
         lang=$(od -An -tu1 -j8 -N1 "$cfg" 2>/dev/null | tr -d ' ')
         case "$lang" in [0-5]) sed -i "s/^lit_language = .*/lit_language = $lang/" "$ini" ;; esac
     fi
     echo "settings.ini creado (lit_language=${lang:-0})"
 fi
+
+# EmulationStation (ClonDiClon) entry: description + the game's own title picture, added once to gamelist.xml.
+es=/home/player/.local/clondiclon/ports
+name="Bugs Bunny Perdido en el Tiempo"
+if [ -f "$es/gamelist.xml" ] && ! grep -q "$name.sh" "$es/gamelist.xml"; then
+    mkdir -p "$es/downloaded_images"
+    pic=$(ls "$datas"/[Bb][Zz][Ee]/[Tt][Ii][Tt][Ll][Ee].[Bb][Mm][Pp] 2>/dev/null | head -n 1)
+    [ -n "$pic" ] && cp "$pic" "$es/downloaded_images/$name.bmp"
+    cp -p "$es/gamelist.xml" "$es/gamelist.xml.antes-bbtime.bak"
+    entry="  <game>\n    <path>./$name.sh</path>\n    <name>Bugs Bunny: Perdido en el Tiempo</name>\n    <desc>Bugs Bunny: Lost in Time (PC 1999) con el motor nativo bbtime, como el original: 640x480, 30 Hz. Requiere tu juego en ports/bbtime/lit/Datas.</desc>\n    <image>./downloaded_images/$name.bmp</image>\n  </game>\n</gameList>"
+    sed -i "s#</gameList>#$entry#" "$es/gamelist.xml"
+    echo "entrada de EmulationStation agregada"
+fi
+
 # The original saves next to bugs.exe are imported once (bbtime keeps its own copy in user/data/bbtime/saves/lit).
 import=""
 if [ ! -d "$XDG_DATA_HOME/bbtime/saves/lit" ] && ls "$datas"/[Bb][Ii][Nn]/[Ss]avegame*.dat >/dev/null 2>&1; then
@@ -57,10 +72,11 @@ export BBTIME_DATA="$here"                        # <data root>/lit = this port'
 # fbcon must not draw over the game.
 printf '\033[?25l' >/dev/tty1 2>/dev/null || true
 
-# Private loader and libraries only for this process (exporting LD_LIBRARY_PATH breaks firmware tools such as dmesg).
-# libarmhf first (glibc/libstdc++ 14, OpenAL, FreeType, SDL3), then the firmware for Mesa Lima (EGL, GLES2, GBM, DRM).
-libs="$here/libarmhf:/usr/lib:/lib"
-"$here/libarmhf/ld-linux-armhf.so.3" --library-path "$libs" "$here/bbtime" \
+# goodluckOS 0.1 is newer than the build sysroot (glibc 2.43, GCC 15 libstdc++, Mesa 26 Lima, SDL 3.4.12): the
+# firmware's loader and libraries first; libarmhf adds OpenAL Soft; libarmhf/compat (SDL 3.4.18, libstdc++ 14, ...)
+# only fills in what an older firmware lacks. Only for this process (an exported LD_LIBRARY_PATH breaks dmesg).
+libs="/usr/lib:/lib:$here/libarmhf:$here/libarmhf/compat"
+/lib/ld-linux-armhf.so.3 --library-path "$libs" "$here/bbtime" \
     --game lit --menu --fidelity original --width 640 --height 480 --fullscreen $import "$@"
 rc=$?
 printf '\033[?25h' >/dev/tty1 2>/dev/null || true

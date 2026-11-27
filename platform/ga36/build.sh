@@ -29,12 +29,11 @@ arm-linux-gnueabihf-strip $P/bbtime
 cp /src/platform/ga36/launch.sh /src/platform/ga36/settings-ga36.ini /src/platform/ga36/alsoft.conf $P/
 cp /src/platform/ga36/bbtime.puppy /out/stage/.local/share/applications/
 printf "Copia aqui tu juego de PC: las carpetas Bin, Bze, Track y Speeches (Datas = carpeta del juego instalado).\n" > $P/lit/Datas/COPIA-AQUI-TU-JUEGO.txt
-# Private runtime: the trixie loader + every non-firmware library bbtime needs (EGL/GLES/GBM/DRM come from the
+# Private runtime: every non-firmware library bbtime needs (EGL/GLES/GBM/DRM come from the
 # firmware: Mesa Lima). SDL3 is the one from this sysroot unless platform/ga36/libSDL3.so.0 overrides it.
 L=/usr/lib/arm-linux-gnueabihf
-cp -L /usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3 $P/libarmhf/ 2>/dev/null || cp -L $L/ld-linux-armhf.so.3 $P/libarmhf/
 need() { arm-linux-gnueabihf-readelf -d "$1" | sed -n "s/.*NEEDED.*\[\(.*\)\]/\1/p"; }
-firmware="libEGL.so.1 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 libasound.so.2"
+firmware="libEGL.so.1 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 libasound.so.2 ld-linux-armhf.so.3"
 queue=$(need $P/bbtime); seen=""
 while [ -n "$queue" ]; do
   set -- $queue; lib=$1; shift; queue="$*"
@@ -45,7 +44,18 @@ while [ -n "$queue" ]; do
   cp -L "$f" $P/libarmhf/
   queue="$queue $(need "$f")"
 done
-cp -L /opt/sdl3/lib/libSDL3.so.0 $P/libarmhf/
+# goodluckOS 0.1 already has glibc 2.43, libstdc++ (GCC 15), SDL 3.4.12, FreeType: everything but OpenAL Soft is only a
+# fallback behind the firmware copy (launch.sh library order).
+mkdir -p $P/libarmhf/compat
+for f in $P/libarmhf/*.so*; do case $(basename $f) in libopenal.so.1) ;; *) mv $f $P/libarmhf/compat/ ;; esac; done
+cp -L /opt/sdl3/lib/libSDL3.so.0 $P/libarmhf/compat/
+E="/out/stage/.local/clondiclon/ports/Bugs Bunny Perdido en el Tiempo.sh"
+mkdir -p "$(dirname "$E")"
+printf "#!/bin/sh
+exec /bin/sh /home/player/ports/bbtime/launch.sh
+" > "$E"
+chmod +x "$E" $P/launch.sh $P/bbtime
+ls -la $P/libarmhf/compat
 ls -la $P/libarmhf
 du -sh $P
 '

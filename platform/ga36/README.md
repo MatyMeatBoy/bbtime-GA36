@@ -1,0 +1,68 @@
+# Bugs Bunny: Perdido en el Tiempo en la GA36-MB (y notas para la R36S)
+
+Port de **bbtime** (reimplementación nativa del motor de Behaviour, [upstream](https://github.com/sergen213/bugs-bunny-time-linux))
+a la **GA36-MB V1.2** (Allwinner A33, 4× Cortex-A7, Mali-400 con Mesa Lima, 512 MiB, panel 640×480 a 59,7 Hz,
+goodluckOS / ClonDiClon). Mantenido por MatyMeatBoy en la rama `ga36` de este fork.
+
+**Objetivo: que se vea y se juegue como el PC de 1999**, no como un remaster. El original corría a 640×480 4:3 y
+30 Hz; el panel es justo 640×480 4:3, así que en la consola se juega en *Original Fidelity*: mismo campo de visión
+(51,28°), texturas filtradas como `bugs.exe` (lineal, sin mipmaps), niebla y orden de transparencias del exe, lógica
+a 30 ticks por segundo y **un cuadro dibujado por tick** (sin interpolación ni mejoras de BBLIT). Las mejoras de
+BBLIT-Remaster / el modo Enhanced (distancia ×2, haze, cámara en stick derecho, buffer de salto) quedan fuera.
+
+## Instalar
+
+1. Descomprimir el ZIP en la raíz de la partición **HOME** de la microSD (crea `ports/bbtime/` y la entrada de Puppy).
+2. Copiar **tu** juego de PC instalado (la carpeta con `Bin`, `Bze`, `Track`, `Speeches`) a `ports/bbtime/lit/Datas/`.
+   Probado con la edición española *Bugs Bunny: Perdido en el Tiempo*. El idioma se lee de `Bin/config.pc`.
+3. **Ports → Bugs Bunny: Perdido en el Tiempo.** Las partidas de `Bin/Savegame*.dat` se importan la primera vez.
+
+El ZIP no lleva datos del juego. Registro de la última ejecución: `ports/bbtime/user/last-run.log`.
+
+## Cómo está hecho
+
+| Pieza | Qué |
+| --- | --- |
+| `engine/render/src/renderer_gles2.cpp` | El `Renderer` de GL 3.3 reescrito para **OpenGL ES 2.0**: sin VAO, sin sampler objects, sin `glDrawElementsBaseVertex` (atributos re-apuntados por malla, índices de 16 bits relativos), GLSL ES 1.00 con un programa por combinación de modo (aditivo/ABR, gamma PC, niebla, alpha test) en vez de ramas por uniform, NPOT con reescalado si falta `GL_OES_texture_npot` |
+| `-DBBTIME_GA36=ON` | Solo el juego: GLES2, sin Vulkan, sin launcher Qt, sin tests |
+| `apps/bbtime/main.cpp` | En la GA36 y Original Fidelity no se redibuja si no hubo tick nuevo (30 cuadros/s como el exe, la mitad de GPU); overlay de diagnóstico apagado (`BBTIME_OVERLAY=1`) |
+| `setup-chroot.sh` | Chroot Debian trixie en WSL con `g++-14-arm-linux-gnueabihf` (el motor es C++26: `std::print`) |
+| `build.sh` | Compila y prepara `out/stage`: binario + **cargador y libs propios** en `libarmhf/` (glibc 2.41, libstdc++ 14, OpenAL Soft, FreeType, SDL 3.4.18 KMSDRM de ReKHCoM). EGL/GLES2/GBM/DRM/ALSA salen del firmware (Mesa Lima) |
+| `launch.sh` | XDG dentro del port, mapeo de mando del firmware, `SDL_VIDEODRIVER=kmsdrm`, OpenAL→ALSA, cargador privado solo para el proceso (`--library-path`, sin exportar `LD_LIBRARY_PATH`) |
+| `qemu-smoke.sh` | ARMv7 en QEMU con Mesa llvmpipe (GLES2) y video offscreen: capturas de nivel/menú sin consola |
+| `usb/prueba*.sh` | Trabajos de USBdiag (cola de la GA36, ver ClonDiClon `docs/usbdiag.md`) |
+
+```sh
+# WSL (Ubuntu 22.04) como root
+bash platform/ga36/setup-chroot.sh        # una vez
+bash platform/ga36/build.sh               # -> out/stage
+bash platform/ga36/qemu-smoke.sh "/mnt/d/.../Bugs Bunny Perdido en el Tiempo" L01A 30
+```
+
+## Notas para la R36S (RK3326) — qué se lleva tal cual y qué cambia
+
+La R36S también es 640×480 4:3, así que **el mismo enfoque "original" aplica sin cambios de encuadre**. Diferencias:
+
+| Tema | GA36 (A33) | R36S (RK3326) | Qué hacer |
+| --- | --- | --- | --- |
+| CPU / ABI | Cortex-A7 ARMv7 hard-float | 4× Cortex-A35 **AArch64** | Otro toolchain: `g++-aarch64-linux-gnu` del mismo chroot trixie, `-mcpu=cortex-a35`; mismas fuentes |
+| GPU | Mali-400 (Lima): solo GLES 2.0, fragment shader mediump | Mali-G31 (Panfrost): **GLES 3.1/3.2** | `renderer_gles2.cpp` funciona igual; en la R36S se puede probar el renderer GL de escritorio vía GLES3 o subir precisión (highp) en el fragment shader |
+| Panel | 59,7 Hz (ajustable por KMS; ver ClonDiClon `docs/pantalla.md`) | ~60 Hz | 30 ticks = 1 cuadro cada 2 refrescos en ambos |
+| SDL | SDL 3.4.18 propia (ReKHCoM armhf) | ArkOS/dArkOS traen SDL2; SDL3 propia aarch64 (ReKHCoM `r36s-v0.4-pre` ya la tiene) | Empaquetar SDL3 aarch64 |
+| Lanzador | Puppy `.puppy` + ClonDiClon | **PortMaster** (`control.txt`, `gptokeyb`, `$GAMEDIR`) | Script PortMaster; el mando de la R36S va por `SDL_GAMECONTROLLERCONFIG` de PortMaster |
+| RAM | 512 MiB | 1 GiB | La R36S podría usar mipmaps / texturas sin reescalar sin problema |
+| Audio | ALSA vía OpenAL Soft | ALSA (o PulseAudio en algunos firmwares) | `ALSOFT_DRIVERS` según firmware |
+
+Ideas que se acomodan mejor en la R36S que en la GA36 (anotadas para el futuro):
+
+- Más margen de GPU (G31 ≈ 2–3× Mali-400): `BBTIME_EVERY_FRAME=1` no hace falta en Original, pero permitiría una opción
+  "suave" (Enhanced con interpolación a 60 Hz) para quien la quiera, desactivada por defecto.
+- Fragment shader `highp`: niebla y `vDist` sin la cuantización de mediump.
+- 1 GiB permite precargar el banco de sonido / pistas completas sin tirones de microSD.
+
+## Pendiente / medir en placa
+
+- FPS real en L01A, hub LS01 y el título en la GA36 (USBdiag `usb/prueba1.sh`).
+- Si Lima no ofrece `GL_OES_texture_npot`, el reescalado de texturas NPOT cuesta memoria: medir.
+- Si el panel arranca a 55 Hz, el ritmo de 30 ticks no encaja: adoptar el modo KMS a 59,73 Hz de ShiningSource.
+- Mapeo de botones del mando de la GA36 contra el layout PS1 (✕ ○ □ △ L1 R1 L2 R2) del juego.

@@ -2236,6 +2236,8 @@ int run(const std::optional<Args>& args) {
             }
         }
         bb::FixedStep step;
+        struct Prof { bool on = false; uint64_t since = 0, lastFrame = 0, frames = 0, ticks = 0, tick = 0, draw = 0, present = 0, worst = 0; };
+        Prof prof{.on = std::getenv("BBTIME_PROFILE") && *std::getenv("BBTIME_PROFILE") == '1', .since = SDL_GetTicksNS(), .lastFrame = SDL_GetTicksNS()};
         if (const char* m = std::getenv("BBTIME_MOTION"); m && std::strchr(m, ':')) {  // see App::MotionTrace
             app.motion.steps = std::max(1, std::atoi(m));
             app.motion.f = std::fopen(std::strchr(m, ':') + 1, "w");
@@ -2260,7 +2262,10 @@ int run(const std::optional<Args>& args) {
                 app.alpha = 1.0f, app.motion.sub = app.motion.steps;
             } else {
                 const int n = step.advance(dt);
+                const uint64_t tickT0 = SDL_GetTicksNS();
                 for (int k = n; k > 0; --k) app.tick(float(step.dt));
+                prof.tick += SDL_GetTicksNS() - tickT0;
+                prof.ticks += uint64_t(n);
                 app.alpha = step.alpha();
                 app.frameDt = float(std::min(dt, 0.25));
 #ifdef BBTIME_GA36
@@ -2329,7 +2334,9 @@ int run(const std::optional<Args>& args) {
                 const bb::AudioDevice* dev = bbtime::audioDevice();
                 app.tbPlay->world.speechEnded = !dev || !dev->musicPlaying();
             } else bbtime::playMusic(modded(track), modded(next), paused);
+            const uint64_t drawT0 = SDL_GetTicksNS();
             app.draw();
+            prof.draw += SDL_GetTicksNS() - drawT0;
             ++frame;
             if (!args->screenshot.empty() && frame >= args->frames) {
                 const bool ok = app.r.screenshot(args->screenshot);
@@ -2337,7 +2344,20 @@ int run(const std::optional<Args>& args) {
                              ok ? "written" : "FAILED", app.frameTime * 1000.0, app.simTick, app.play ? int(app.play->world.ticks) : -1);
                 app.running = false;
             }
+            const uint64_t presentT0 = SDL_GetTicksNS();
             app.r.present();
+            const uint64_t frameEnd = SDL_GetTicksNS();
+            prof.present += frameEnd - presentT0;
+            prof.worst = std::max(prof.worst, frameEnd - prof.lastFrame);
+            prof.lastFrame = frameEnd;
+            ++prof.frames;
+            if (prof.on && frameEnd - prof.since >= 2'000'000'000ull) {  // BBTIME_PROFILE=1: 2 s averages, ms
+                const double f = double(std::max<uint64_t>(prof.frames, 1)) * 1e6;
+                std::println(stderr, "prof: {:.1f} fps  {} ticks  tick {:.2f}  draw {:.2f}  present {:.2f}  worst {:.1f} ms  draws {}",
+                             double(prof.frames) * 1e9 / double(frameEnd - prof.since), prof.ticks, double(prof.tick) / f,
+                             double(prof.draw) / f, double(prof.present) / f, double(prof.worst) / 1e6, app.r.drawCalls());
+                prof = Prof{.on = true, .since = frameEnd, .lastFrame = frameEnd};
+            }
         }
         if (app.motion.f) std::fclose(app.motion.f);
         if (!args->record.empty()) {

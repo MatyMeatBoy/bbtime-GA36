@@ -18,6 +18,7 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -46,7 +47,10 @@ void main() {
     if (uLinearZ.y > uLinearZ.x) gl_Position.z = (2.0 * (vDist - uLinearZ.x) / (uLinearZ.y - uLinearZ.x) - 1.0) * gl_Position.w;
 })";
 
-// Feature macros (one program each): ADDITIVE 0..3 (see renderer.cpp uAdditive), GAMMA, FOG, ALPHATEST, UVCLAMP.
+// Feature macros (one program each): ADDITIVE 0..3 (see renderer.cpp uAdditive), SCALE (vertex colour scale != 1),
+// FOG, ALPHATEST, UVCLAMP. Every per-texel step of renderer.cpp (PC texel gamma, the ABR 0/1/3 max-channel lift and its
+// alpha, the ABR 2 luma) is a function of the texel alone, so it is baked into the texture on the CPU (bakeTexel):
+// identical output, and the Mali-400 runs one texture fetch, one multiply and the fog.
 constexpr const char* kFs3D = R"(
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -58,7 +62,6 @@ uniform float uAlphaRef;
 uniform vec2 uFog;
 uniform vec3 uFogColor;
 uniform float uColorScale;
-uniform float uTexGamma;
 uniform vec2 uHalfTexel;
 varying vec2 vUv;
 varying vec4 vCol;
@@ -69,24 +72,19 @@ void main() {
     uv = clamp(uv, uHalfTexel, 1.0 - uHalfTexel);
 #endif
     vec4 t = texture2D(uTex, uv);
-    vec4 vc = vCol;
-#if ADDITIVE == 2
-    float luma = floor(dot(t.rgb * 255.0, vec3(0.299, 0.587, 0.114)) + 1e-3) / 255.0;
-#endif
 #if ADDITIVE == 3
-    float mx = floor(max(t.r, max(t.g, t.b)) * 255.0 + 0.5), va = floor(vCol.a * 255.0 + 0.5);
-    t.rgb += (255.0 - mx) / 255.0;
-    t.a *= (va == 128.0 ? floor(mx / 2.0) : va == 64.0 ? floor(mx / 4.0) : mx - floor(mx / 4.0)) / 255.0;
-    vc.a = 1.0;
+    // Baked: rgb = gamma(texel + 255 - max), alpha = max (0 where the texel is transparent); the vertex alpha names the
+    // mode: 128 -> max/2, 64 -> max/4, else max - max/4 (bugs.exe 0x420d10).
+    float mx = floor(t.a * 255.0 + 0.5), va = floor(vCol.a * 255.0 + 0.5);
+    vec4 c = vec4(t.rgb * vCol.rgb, (va == 128.0 ? floor(mx / 2.0) : va == 64.0 ? floor(mx / 4.0) : mx - floor(mx / 4.0)) / 255.0);
+#elif ADDITIVE == 2
+    vec4 c = vec4(0.0, 0.0, 0.0, t.a * vCol.a);  // baked alpha = trunc luma of the raw texel
+#else
+    vec4 c = t * vCol;  // baked rgb = PC texel gamma
 #endif
-#if GAMMA
-    t.rgb = floor(256.0 * pow(t.rgb * (255.0 / 256.0), vec3(uTexGamma)) + 1e-3) / 255.0;
-#endif
-    vec4 c = t * vc;
-#if ADDITIVE == 2
-    c = vec4(0.0, 0.0, 0.0, luma * vCol.a);
-#endif
+#if SCALE
     c.rgb = min(c.rgb * uColorScale, vec3(1.0));
+#endif
 #if ALPHATEST
     if (c.a < uAlphaRef) discard;
 #endif
@@ -172,7 +170,7 @@ uint32_t nextPow2(uint32_t v) {
 struct Prog3D {
     GLuint prog = 0;
     GLint viewProj = -1, view = -1, linearZ = -1, alphaRef = -1, fog = -1, fogColor = -1, colorScale = -1,
-          texGamma = -1, halfTexel = -1, tex = -1;
+          halfTexel = -1, tex = -1;
 };
 struct State {
     bool npot = false, uint32Idx = false;
@@ -181,6 +179,10 @@ struct State {
     std::unordered_map<GLuint, std::pair<uint32_t, uint32_t>> texSize;
     GLuint sceneIbo32 = 0, actorIbo32 = 0;                   // meshes over 65535 vertices (needs OES_element_index_uint)
     GLint u2dTex = -1;
+    struct Cpu { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; };
+    std::unordered_map<GLuint, Cpu> cpu;                     // scene texture -> its texels (bleedTransparent applied)
+    std::unordered_map<uint64_t, GLuint> bakes;              // (texture << 2 | kind) -> baked copy
+    float bakeGamma = 1.0f;
 };
 State g;
 
@@ -228,7 +230,7 @@ void deleteTexture(GLuint t) {
 const Prog3D& program(uint32_t key) {
     auto it = g.progs.find(key);
     if (it != g.progs.end()) return it->second;
-    const std::string defs = std::format("#define ADDITIVE {}\n#define GAMMA {}\n#define FOG {}\n#define ALPHATEST {}\n#define UVCLAMP {}\n",
+    const std::string defs = std::format("#define ADDITIVE {}\n#define SCALE {}\n#define FOG {}\n#define ALPHATEST {}\n#define UVCLAMP {}\n",
                                          key & 3, (key >> 2) & 1, (key >> 3) & 1, (key >> 4) & 1, (key >> 5) & 1);
     Prog3D p;
     p.prog = link(kVs3D, defs + kFs3D);
@@ -239,7 +241,6 @@ const Prog3D& program(uint32_t key) {
     p.fog = glGetUniformLocation(p.prog, "uFog");
     p.fogColor = glGetUniformLocation(p.prog, "uFogColor");
     p.colorScale = glGetUniformLocation(p.prog, "uColorScale");
-    p.texGamma = glGetUniformLocation(p.prog, "uTexGamma");
     p.halfTexel = glGetUniformLocation(p.prog, "uHalfTexel");
     p.tex = glGetUniformLocation(p.prog, "uTex");
     glUseProgram(p.prog);
@@ -375,7 +376,7 @@ std::string Renderer::init(const WindowConfig& cfg) {
     glUniform1i(g.u2dTex, 0);
     // The common Original Fidelity programs up front: no shader compile hitch on the first level.
     for (uint32_t k : {0u, 1u << 3, 1u << 4, (1u << 4) | (1u << 3), 1u, 1u | (1u << 3), 3u, 3u | (1u << 3), 3u | (1u << 4), 3u | (1u << 4) | (1u << 3), 2u, 2u | (1u << 3)})
-        for (uint32_t gm : {0u, 1u << 2}) program(k | gm);
+        program(k);
 
     sampNearest_ = kNearestRepeat;
     sampLinear_ = kLinearRepeat;
@@ -400,7 +401,51 @@ void Renderer::setVsync(bool on) { SDL_GL_SetSwapInterval(on ? 1 : 0); }
 
 void Renderer::setFullscreen(bool on) { SDL_SetWindowFullscreen(window_, on); }
 
+void dropBakes() {
+    for (auto& [k, t] : g.bakes) deleteTexture(t);
+    g.bakes.clear();
+}
+
+// The texture a draw samples: scene textures carry the per-texel work of renderer.cpp's fragment shader, baked once.
+// additive (shader mode) 0/1: PC texel gamma floor(256 (c/256)^g); 3 (LiT ABR 0/1/3): rgb = gamma(c + 255 - max),
+// alpha = max where the texel is opaque; 2 (ABR 2): alpha = trunc luma of the raw texel. Non-scene textures (white,
+// 2-D images) are their own bake: white stays white in every mode.
+GLuint baked(GLuint raw, uint32_t additive, float gamma) {
+    const uint32_t kind = additive == 1 ? 0 : additive;
+    if (kind == 0 && gamma == 1.0f) return raw;
+    const auto src = g.cpu.find(raw);
+    if (src == g.cpu.end()) return raw;
+    if (gamma != g.bakeGamma) {
+        dropBakes();
+        g.bakeGamma = gamma;
+    }
+    const uint64_t key = uint64_t(raw) << 2 | kind;
+    if (auto it = g.bakes.find(key); it != g.bakes.end()) return it->second;
+    uint8_t lut[256];
+    for (int c = 0; c < 256; ++c)
+        lut[c] = uint8_t(std::min(255.0, std::floor(256.0 * std::pow(double(c) / 256.0, double(gamma)) + 1e-3)));
+    std::vector<uint8_t> px = src->second.rgba;
+    for (size_t i = 0; i + 3 < px.size(); i += 4) {
+        uint8_t* t = &px[i];
+        if (kind == 0) {
+            t[0] = lut[t[0]], t[1] = lut[t[1]], t[2] = lut[t[2]];
+        } else if (kind == 3) {
+            const int m = std::max({t[0], t[1], t[2]});
+            for (int c = 0; c < 3; ++c) t[c] = lut[std::min(255, t[c] + 255 - m)];
+            t[3] = uint8_t((t[3] * m + 127) / 255);
+        } else {  // 2
+            t[3] = uint8_t(std::floor(0.299 * t[0] + 0.587 * t[1] + 0.114 * t[2] + 1e-3));
+            t[0] = t[1] = t[2] = 0;
+        }
+    }
+    const GLuint t = makeTexture(src->second.w, src->second.h, px.data(), true);
+    g.bakes.emplace(key, t);
+    return t;
+}
+
 void Renderer::freeScene() {
+    dropBakes();
+    for (GLuint t : sceneTextures_) g.cpu.erase(t);
     for (GLuint t : sceneTextures_) deleteTexture(t);
     sceneTextures_.clear();
     meshes_.clear();
@@ -418,14 +463,26 @@ void Renderer::uploadScene(const Scene& scene) {
     linearOriginal_ = scene.game == GameId::LostInTime;
     for (const Texture& t : scene.textures) {
         const bool valid = t.width && t.height && t.rgba.size() == size_t(t.width) * t.height * 4;
-        sceneTextures_.push_back(!valid       ? 0
-                                 : t.hasAlpha ? makeTexture(t.width, t.height, bleedTransparent(t).data(), true)
-                                              : makeTexture(t.width, t.height, t.rgba.data(), true));
+        if (!valid) {
+            sceneTextures_.push_back(0);
+            continue;
+        }
+        State::Cpu c{t.width, t.height, t.hasAlpha ? bleedTransparent(t) : t.rgba};
+        const GLuint gl = makeTexture(t.width, t.height, c.rgba.data(), true);
+        sceneTextures_.push_back(gl);
+        g.cpu.emplace(gl, std::move(c));
+        if (scene.pcTexGamma != 1.0f) baked(gl, 0, scene.pcTexGamma);  // Original Fidelity's set, at load (no hitch)
     }
     auto glTex = [&](int32_t i) { return i >= 0 && size_t(i) < sceneTextures_.size() && sceneTextures_[size_t(i)] ? sceneTextures_[size_t(i)] : white_; };
     for (const TextureAnim& a : scene.textureAnims) {
         GpuTexAnim& ga = texAnims_.emplace_back(GpuTexAnim{{}, a.startFrame, std::max(a.holdTicks, 1u)});
         for (int32_t f : a.frames) ga.frames.push_back(glTex(f));
+    }
+    {
+        size_t bytes = 0, npot = 0;
+        for (const Texture& t : scene.textures) bytes += t.rgba.size(), npot += !pow2(t.width) || !pow2(t.height);
+        std::println(stderr, "gles2: scene {} textures {:.1f} MiB ({} NPOT), gamma {:.3f}, colorScale {:.3f}", scene.textures.size(),
+                     double(bytes) / 1048576.0, npot, scene.pcTexGamma, scene.colorScale);
     }
     std::vector<Vertex> verts;
     std::vector<uint32_t> idx;
@@ -558,7 +615,6 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             glUniform2f(p.linearZ, pcLit ? s.zNear : 0.0f, pcLit ? s.zFar : 0.0f);
             glUniform3fv(p.fogColor, 1, s.fogColor);
             glUniform1f(p.colorScale, colorScale);
-            glUniform1f(p.texGamma, texGamma);
         }
         const int want = &mvp == &vpBack ? 2 : 1;
         if (it->second != want) {
@@ -594,7 +650,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         const float alphaRef = m.blend == Blend::AlphaTest ? 0.5f : ref;
         const uint32_t additive = pcSemi(m) ? 3 : original && m.blend == Blend::Subtract ? 2 : m.blend == Blend::Additive || m.blend == Blend::Subtract;
         const bool uvClamp = !original && m.blend != Blend::Opaque && m.blend != Blend::AlphaTest && m.unitUv;
-        const uint32_t key = additive | (texGamma != 1.0f ? 4u : 0u) | (f.y > f.x ? 8u : 0u) | (alphaRef >= 0.0f ? 16u : 0u) | (uvClamp ? 32u : 0u);
+        const uint32_t key = additive | (colorScale != 1.0f ? 4u : 0u) | (f.y > f.x ? 8u : 0u) | (alphaRef >= 0.0f ? 16u : 0u) | (uvClamp ? 32u : 0u);
         const Prog3D* p = use(key, m.background && m.farClip > 0.0f ? vpBack : vp3);
         if (f.y > f.x) glUniform2f(p->fog, f.x, f.y);
         if (alphaRef >= 0.0f) glUniform1f(p->alphaRef, alphaRef);
@@ -611,6 +667,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             tex = lt < 0 ? a.frames[(a.start + texTick_ / a.hold) % a.frames.size()]
                          : size_t(lt) < sceneTextures_.size() && sceneTextures_[size_t(lt)] ? sceneTextures_[size_t(lt)] : white_;
         }
+        tex = baked(tex, additive, texGamma);
         glBindTexture(GL_TEXTURE_2D, tex);
         setMode(tex, samp);
         if (uvClamp) {

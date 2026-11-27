@@ -4,9 +4,15 @@
 H=/home/player/ports/bbtime-test
 cd /home/player/ports || exit 1
 echo "carga inicio: $(cat /proc/loadavg)"
-if [ -f bbtime-test.tar ]; then rm -rf bbtime-test; tar xf bbtime-test.tar && rm -f bbtime-test.tar; fi
+if [ -f bbtime-test.tar ]; then rm -rf bbtime-test; tar xmf bbtime-test.tar && rm -f bbtime-test.tar; fi
 [ -x "$H/bbtime" ] || { echo "sin binario"; ls -la /home/player/ports | head; exit 1; }
-chmod +x "$H/bbtime" "$H/libarmhf/ld-linux-armhf.so.3"
+chmod +x "$H/bbtime"
+# The firmware is newer (glibc 2.43, Mesa 26): its loader and libc; our libstdc++/libgcc only as a fallback.
+mkdir -p "$H/libarmhf/compat"
+for f in ld-linux-armhf.so.3 libc.so.6 libm.so.6 libstdc++.so.6 libgcc_s.so.1; do
+  [ -f "$H/libarmhf/$f" ] && mv "$H/libarmhf/$f" "$H/libarmhf/compat/"
+done
+ls /lib/libstdc++* /usr/lib/libstdc++* /usr/lib/libSDL3* /usr/lib/libopenal* /usr/lib/libfreetype* 2>/dev/null
 cd "$H"
 export XDG_CONFIG_HOME="$H/user/config" XDG_DATA_HOME="$H/user/data" XDG_STATE_HOME="$H/user/state"
 mkdir -p "$XDG_CONFIG_HOME/bbtime"
@@ -18,8 +24,13 @@ run() {
   name=$1; shift
   echo "=== $name: $*"
   t0=$(cut -d' ' -f1 /proc/uptime)
-  timeout 120 ./libarmhf/ld-linux-armhf.so.3 --library-path "$H/libarmhf:/usr/lib:/lib" ./bbtime "$@" > "$H/$name.log" 2>&1
-  echo "rc $? en $(awk -v a=$t0 -v b=$(cut -d' ' -f1 /proc/uptime) 'BEGIN{print b-a}') s"
+  /lib/ld-linux-armhf.so.3 --library-path "$H/libarmhf:/usr/lib:/lib:$H/libarmhf/compat" ./bbtime "$@" > "$H/$name.log" 2>&1 &
+  pid=$!
+  ( sleep 150; kill $pid 2>/dev/null; sleep 3; kill -9 $pid 2>/dev/null ) &
+  w=$!
+  wait $pid; rc=$?
+  kill $w 2>/dev/null
+  echo "rc $rc en $(awk -v a=$t0 -v b=$(cut -d' ' -f1 /proc/uptime) 'BEGIN{print b-a}') s"
   tail -n 25 "$H/$name.log"
 }
 run l01a --game lit --level L01A --fidelity original --width 640 --height 480 --fullscreen --frames 600 --screenshot "$H/l01a.png"
