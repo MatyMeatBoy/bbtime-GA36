@@ -368,6 +368,7 @@ struct App {
     int mainSel = 0, optSel = 0, gameIdx = 0, levelSel = 0;
     int styleIdx = 0;                     // game whose look the collection menu wears (the last highlighted one)
     std::map<std::pair<std::string, int>, Game::Image> ttfCache;  // TB menu text images by {text, cell px}
+    uint64_t profPose = 0;  // BBTIME_PROFILE: ns in poseActors since the last report
 #ifdef BBTIME_GA36
     // Handheld: the original's clean screen; BBTIME_OVERLAY=1 (or the gamepad's North button in menus) shows diagnostics.
     bool running = true, overlay = [] { const char* e = std::getenv("BBTIME_OVERLAY"); return e && *e == '1'; }(),
@@ -1425,7 +1426,11 @@ struct App {
                 hazeFresh = false;
                 s.haze = float(args.cfg.haze) / 100.0f, s.hazeTop = hazeTop;
             }
-            poseActors(lerp, c);
+            {
+                const uint64_t t0 = SDL_GetTicksNS();
+                poseActors(lerp, c);
+                profPose += SDL_GetTicksNS() - t0;
+            }
             feedWater(lerp);
             // LiT zone/portal visibility (0x44c270): eye + player zones; the free-fly camera sees every zone.
             // Debug: BBTIME_LIT_ALL_ZONES=1 draws every zone (A/B against the walk).
@@ -1507,7 +1512,7 @@ struct App {
         const auto shownPose = [&](const bb::AnimState* prev, const bb::AnimState& cur) {
             return lerp && prev ? bb::interpolatePose(*prev, cur, alpha) : cur;
         };
-        actorMeshes.clear();
+        bb::recycleMeshes(actorMeshes);
         motion.marks.clear();
         const auto traced = [&](int id, size_t first) { if (motion.f) motion.marks.emplace_back(id, first, actorMeshes.size()); };
         for (size_t i = 0; i < scene.actors.size(); ++i) {
@@ -2353,9 +2358,10 @@ int run(const std::optional<Args>& args) {
             ++prof.frames;
             if (prof.on && frameEnd - prof.since >= 2'000'000'000ull) {  // BBTIME_PROFILE=1: 2 s averages, ms
                 const double f = double(std::max<uint64_t>(prof.frames, 1)) * 1e6;
-                std::println(stderr, "prof: {:.1f} fps  {} ticks  tick {:.2f}  draw {:.2f}  present {:.2f}  worst {:.1f} ms  draws {}",
+                std::println(stderr, "prof: {:.1f} fps  {} ticks  tick {:.2f}  draw {:.2f} (pose {:.2f})  present {:.2f}  worst {:.1f} ms  draws {}",
                              double(prof.frames) * 1e9 / double(frameEnd - prof.since), prof.ticks, double(prof.tick) / f,
-                             double(prof.draw) / f, double(prof.present) / f, double(prof.worst) / 1e6, app.r.drawCalls());
+                             double(prof.draw) / f, double(app.profPose) / f, double(prof.present) / f, double(prof.worst) / 1e6, app.r.drawCalls());
+                app.profPose = 0;
                 prof = Prof{.on = true, .since = frameEnd, .lastFrame = frameEnd};
             }
         }

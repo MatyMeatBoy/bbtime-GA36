@@ -47,7 +47,7 @@ done
 # goodluckOS 0.1 already has glibc 2.43, libstdc++ (GCC 15), SDL 3.4.12, FreeType: everything but OpenAL Soft is only a
 # fallback behind the firmware copy (launch.sh library order).
 mkdir -p $P/libarmhf/compat
-for f in $P/libarmhf/*.so*; do case $(basename $f) in libopenal.so.1) ;; *) mv $f $P/libarmhf/compat/ ;; esac; done
+for f in $P/libarmhf/*.so*; do case $(basename $f) in libopenal.so.1) ;; libc.so.6|libm.so.6) rm -f $f ;; *) mv $f $P/libarmhf/compat/ ;; esac; done
 cp -L /opt/sdl3/lib/libSDL3.so.0 $P/libarmhf/compat/
 E="/out/stage/.local/clondiclon/ports/Bugs Bunny Perdido en el Tiempo.sh"
 mkdir -p "$(dirname "$E")"

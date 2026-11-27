@@ -17,13 +17,13 @@ run() {
   pid=$!
   sleep "$secs"; kill $pid 2>/dev/null; sleep 2; kill -9 $pid 2>/dev/null
   wait $pid 2>/dev/null
-  grep -E "^prof|error|failed|gles2" "$H/$name.log" | tail -n 14
+  grep -E "prof|error|failed|gles2:" "$H/$name.log" | tail -n 14
 }
 common="--game lit --fidelity original --width 640 --height 480 --fullscreen"
-run l01a-30 25 $common --level L01A
-run ls01-30 25 $common --level LS01
-run title-30 22 $common --menu
+run l01a-30 18 $common --level L01A
+run ls01-30 18 $common --level LS01
+run title-30 14 $common --menu
 echo vivo
-BBTIME_EVERY_FRAME=1 run l01a-max 20 $common --level L01A
-BBTIME_EVERY_FRAME=1 run ls01-max 20 $common --level LS01
+BBTIME_EVERY_FRAME=1 run l01a-max 14 $common --level L01A
+BBTIME_EVERY_FRAME=1 run ls01-max 14 $common --level LS01
 echo "carga fin: $(cat /proc/loadavg)"

@@ -87,6 +87,10 @@ void poseActor(const ActorModel& model, const AnimState& st, std::array<int32_t,
                std::array<int32_t, 3> scale, std::vector<Mesh>& out, std::array<int16_t, 3> parentRot = {},
                const std::array<float, 9>* parentM = nullptr);
 
+// Moves every mesh of `meshes` into a per-thread pool (meshes left empty) that poseActor draws its output meshes
+// from, so a frame's posed meshes reuse the last frame's vertex / index storage instead of allocating it again.
+void recycleMeshes(std::vector<Mesh>& meshes);
+
 // Slot positions of the current pose in PS1 axes with an identity root; unwritten slots are NaN. For tests.
 std::vector<std::array<float, 3>> poseSlots(const ActorModel& model, const AnimState& st);
 

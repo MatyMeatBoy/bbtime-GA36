@@ -446,11 +446,27 @@ std::optional<std::array<int32_t, 3>> partOrigin(const ActorModel& model, const 
     return r;
 }
 
+namespace {
+std::vector<Mesh>& meshPool() {
+    thread_local std::vector<Mesh> pool;
+    return pool;
+}
+} // namespace
+
+void recycleMeshes(std::vector<Mesh>& meshes) {
+    std::vector<Mesh>& pool = meshPool();
+    for (Mesh& m : meshes) pool.push_back(std::move(m));
+    meshes.clear();
+}
+
 void poseActor(const ActorModel& model, const AnimState& st, std::array<int32_t, 3> pos, std::array<int16_t, 3> rot,
                std::array<int32_t, 3> scale, std::vector<Mesh>& out, std::array<int16_t, 3> parentRot,
                const std::array<float, 9>* parentM) {
-    std::vector<V3> slots;
-    std::vector<Work> work;
+    thread_local std::vector<V3> slots;
+    thread_local std::vector<Work> work;
+    slots.clear();
+    work.clear();
+    std::vector<Mesh>& pool = meshPool();
     M3 root = coordMatrix(rot, scale);
     if (parentRot != std::array<int16_t, 3>{}) root = mul(coordMatrix(parentRot, std::array{4096, 4096, 4096}), root);
     if (parentM) root = mul(*parentM, root);
@@ -460,11 +476,17 @@ void poseActor(const ActorModel& model, const AnimState& st, std::array<int32_t,
         for (const ActorMesh& am : model.meshes) {
             if (am.object != uint32_t(st.parts[i].object)) continue;
             Mesh& m = out.emplace_back();
+            if (!pool.empty()) {  // reuse a recycled mesh's vertex / index storage (other fields stay default)
+                m.vertices = std::move(pool.back().vertices);
+                m.indices = std::move(pool.back().indices);
+                m.indices.clear();
+                pool.pop_back();
+            }
             m.texture = am.mesh.texture;
             m.textureAnim = am.mesh.textureAnim;
             m.blend = am.mesh.blend;
             m.twoSided = am.mesh.twoSided;
-            m.vertices = am.mesh.vertices;
+            m.vertices.assign(am.mesh.vertices.begin(), am.mesh.vertices.end());
             for (size_t v = 0; v < m.vertices.size(); ++v) {
                 const V3& s = slots[am.slots[v]];
                 m.vertices[v].pos[0] = s[0], m.vertices[v].pos[1] = -s[1], m.vertices[v].pos[2] = -s[2];  // PS1 -> engine

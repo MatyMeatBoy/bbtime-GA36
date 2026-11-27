@@ -172,12 +172,21 @@ struct Prog3D {
     GLint viewProj = -1, view = -1, linearZ = -1, alphaRef = -1, fog = -1, fogColor = -1, colorScale = -1,
           halfTexel = -1, tex = -1;
 };
+struct ProgCache { int mvp = 0; float fogX = NAN, fogY = NAN, alphaRef = NAN, htX = NAN, htY = NAN; };
 struct State {
     bool npot = false, uint32Idx = false;
     std::unordered_map<uint32_t, Prog3D> progs;              // feature key -> program
     std::unordered_map<GLuint, uint32_t> texMode;            // texture -> current Samp
     std::unordered_map<GLuint, std::pair<uint32_t, uint32_t>> texSize;
-    GLuint sceneIbo32 = 0, actorIbo32 = 0;                   // meshes over 65535 vertices (needs OES_element_index_uint)
+    GLuint sceneIbo32 = 0, actorIbo32 = 0;                   // unused (32-bit indices everywhere)
+    std::vector<uint32_t> sceneIdx, stream;                  // scene indices (CPU copy), merged batch indices
+    GLuint streamIbo = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;       // pending batch: (first index, count)
+    std::unordered_map<GLuint, ProgCache> progCache;         // per-frame uniform cache per program
+    std::vector<const void*> translucent;
+    std::vector<PcTri> tris;
+    bool profOn = [] { const char* e = std::getenv("BBTIME_PROFILE"); return e && *e == '1'; }();
+    uint64_t profScene = 0, profActors = 0, items = 0, profFrames = 0;
     GLint u2dTex = -1;
     struct Cpu { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; };
     std::unordered_map<GLuint, Cpu> cpu;                     // scene texture -> its texels (bleedTransparent applied)
@@ -491,29 +500,31 @@ void Renderer::uploadScene(const Scene& scene) {
     upload(1, sceneVbo_, sceneIbo_, verts, idx, GL_STATIC_DRAW);
 }
 
-// GpuMesh::vao: 1 = scene buffers, 2 = actor buffers. Indices stay relative to the mesh (baseVertex is applied by
-// re-pointing the attributes). A mesh with more than 65535 vertices is flagged with the high bit of vao and drawn
-// from the 32-bit index buffer.
+// Indices are absolute (mesh index + its first vertex) and 32-bit (OES_element_index_uint: Lima and Panfrost both
+// have it), so the attributes are pointed once per buffer and a run of draws with the same GL state is merged into one
+// glDrawElements over a streamed index list (A7 + Mesa: the cost of a frame was the per-draw driver work, not the GPU).
+// GpuMesh::vao: 1 = scene buffers, 2 = actor buffers.
 void Renderer::appendMeshes(std::span<const Mesh> in, uint32_t vao, std::vector<Vertex>& verts, std::vector<uint32_t>& idx,
                             std::vector<GpuMesh>& out) const {
     for (const Mesh& m : in) {
         if (m.vertices.empty() || m.indices.empty()) continue;
         glm::vec3 lo(m.vertices[0].pos[0], m.vertices[0].pos[1], m.vertices[0].pos[2]), hi = lo;
+        bool unitUv = true;
         for (const Vertex& v : m.vertices) {
             lo = glm::min(lo, glm::vec3(v.pos[0], v.pos[1], v.pos[2]));
             hi = glm::max(hi, glm::vec3(v.pos[0], v.pos[1], v.pos[2]));
+            unitUv = unitUv && v.uv[0] >= -1e-4f && v.uv[0] <= 1.0001f && v.uv[1] >= -1e-4f && v.uv[1] <= 1.0001f;
         }
         const bool texOk = m.texture >= 0 && size_t(m.texture) < sceneTextures_.size() && sceneTextures_[size_t(m.texture)];
         const bool animOk = m.textureAnim >= 0 && size_t(m.textureAnim) < texAnims_.size() && !texAnims_[size_t(m.textureAnim)].frames.empty();
-        const bool unitUv = std::ranges::all_of(m.vertices, [](const Vertex& v) {
-            return v.uv[0] >= -1e-4f && v.uv[0] <= 1.0001f && v.uv[1] >= -1e-4f && v.uv[1] <= 1.0001f;
-        });
-        const bool big = m.vertices.size() > 65535;
-        out.push_back({texOk ? sceneTextures_[size_t(m.texture)] : white_, m.blend, m.twoSided, int32_t(verts.size()),
-                       uint32_t(idx.size()), uint32_t(m.indices.size()), (lo + hi) * 0.5f, vao | (big ? 0x80000000u : 0u),
+        const uint32_t base = uint32_t(verts.size());
+        out.push_back({texOk ? sceneTextures_[size_t(m.texture)] : white_, m.blend, m.twoSided, int32_t(base),
+                       uint32_t(idx.size()), uint32_t(m.indices.size()), (lo + hi) * 0.5f, vao,
                        animOk ? m.textureAnim : -1, m.zone, m.late, m.background, m.farClip, m.fogEnd, triCentroids(m), unitUv});
         verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
-        idx.insert(idx.end(), m.indices.begin(), m.indices.end());
+        const size_t at = idx.size();
+        idx.resize(at + m.indices.size());
+        for (size_t i = 0; i < m.indices.size(); ++i) idx[at + i] = m.indices[i] + base;
     }
 }
 
@@ -525,32 +536,21 @@ void Renderer::upload(uint32_t vao, uint32_t& vbo, uint32_t& ibo, const std::vec
     }
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(verts.size() * sizeof(Vertex)), verts.data(), usage);
-    // Relative indices are < 65536 for every mesh that is not flagged big; those keep their 32-bit values in a
-    // second buffer (same offsets, so firstIndex addresses both).
-    std::vector<uint16_t> i16(idx.size());
-    bool anyBig = false;
-    for (size_t i = 0; i < idx.size(); ++i) {
-        anyBig |= idx[i] > 0xffff;
-        i16[i] = uint16_t(idx[i]);
-    }
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(i16.size() * sizeof(uint16_t)), i16.data(), usage);
-    GLuint& big = vao == 1 ? g.sceneIbo32 : g.actorIbo32;
-    if (anyBig && g.uint32Idx) {
-        if (!big) glGenBuffers(1, &big);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, big);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(idx.size() * sizeof(uint32_t)), idx.data(), usage);
-    }
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(idx.size() * sizeof(uint32_t)), idx.data(), usage);
+    if (vao == 1) g.sceneIdx = idx;  // CPU copy for merged draws (actors keep theirs in actorIdx_)
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
 void Renderer::setActorMeshes(std::span<const Mesh> meshes) {
+    const uint64_t t0 = SDL_GetTicksNS();
     actorMeshes_.clear();
     actorVerts_.clear();
     actorIdx_.clear();
     appendMeshes(meshes, 2, actorVerts_, actorIdx_, actorMeshes_);
     upload(2, actorVbo_, actorIbo_, actorVerts_, actorIdx_, GL_STREAM_DRAW);
+    g.profActors += SDL_GetTicksNS() - t0;
 }
 
 uint32_t Renderer::createImage(const Texture& t) {
@@ -572,6 +572,7 @@ void Renderer::beginFrame(const Settings&) {
 
 void Renderer::drawScene(const Camera& cam, const Settings& s) {
     if ((meshes_.empty() && actorMeshes_.empty()) || w_ <= 0 || h_ <= 0) return;
+    const uint64_t prof0 = SDL_GetTicksNS();
     flush2D();
     const bool original = s.fidelity == Fidelity::Original;
     const Viewport vp = (original && s.pillarbox) || s.frame43 ? fitAspect(w_, h_, 4.0f / 3.0f) : Viewport{0, 0, w_, h_};
@@ -599,67 +600,99 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     glFrontFace(GL_CCW);
     glCullFace(GL_BACK);
 
-    // Per-program uniforms that are constant for the frame are set lazily the first time a program is used.
-    const Prog3D* cur = nullptr;
-    std::unordered_map<GLuint, int> frameSet;  // program -> 1 once frame uniforms are set, 2 when vpBack is loaded
-    const glm::mat4* curVp = &vp3;
-    auto use = [&](uint32_t key, const glm::mat4& mvp) {
-        const Prog3D& p = program(key);
-        if (cur != &p) {
-            glUseProgram(p.prog);
-            cur = &p;
-        }
-        auto [it, fresh] = frameSet.try_emplace(p.prog, 0);
+    // GL state of one batch; consecutive draws with equal state are merged (their index ranges concatenated, order kept).
+    struct Batch {
+        uint32_t key = ~0u, buffer = 0, blend = 0;  // blend: 0 alpha, 1 add, 2 reverse-subtract (the pass enables it)
+        GLuint tex = 0;
+        bool cull = false, back = false;
+        float fogX = 0, fogY = 0, alphaRef = -1, htX = 0, htY = 0;
+        bool operator==(const Batch&) const = default;
+    };
+    Batch cur, sent;
+    bool sentValid = false;
+    auto& ranges = g.ranges;
+    ranges.clear();
+    g.progCache.clear();
+    GLuint boundVbo = 0, boundIbo = 0, boundProg = 0;
+    uint32_t items = 0;
+
+    auto flush = [&] {
+        if (ranges.empty()) return;
+        const Batch& b = cur;
+        const Prog3D& p = program(b.key);
+        if (p.prog != boundProg) glUseProgram(boundProg = p.prog);
+        auto [pc, fresh] = g.progCache.try_emplace(p.prog);
         if (fresh) {
             glUniformMatrix4fv(p.view, 1, GL_FALSE, glm::value_ptr(view));
             glUniform2f(p.linearZ, pcLit ? s.zNear : 0.0f, pcLit ? s.zFar : 0.0f);
             glUniform3fv(p.fogColor, 1, s.fogColor);
             glUniform1f(p.colorScale, colorScale);
         }
-        const int want = &mvp == &vpBack ? 2 : 1;
-        if (it->second != want) {
-            glUniformMatrix4fv(p.viewProj, 1, GL_FALSE, glm::value_ptr(mvp));
-            it->second = want;
+        ProgCache& c = pc->second;
+        if (const int want = b.back ? 2 : 1; c.mvp != want) {
+            glUniformMatrix4fv(p.viewProj, 1, GL_FALSE, glm::value_ptr(b.back ? vpBack : vp3));
+            c.mvp = want;
         }
-        return &p;
+        if ((b.key & 8u) && (c.fogX != b.fogX || c.fogY != b.fogY)) glUniform2f(p.fog, c.fogX = b.fogX, c.fogY = b.fogY);
+        if ((b.key & 16u) && c.alphaRef != b.alphaRef) glUniform1f(p.alphaRef, c.alphaRef = b.alphaRef);
+        if ((b.key & 32u) && (c.htX != b.htX || c.htY != b.htY)) glUniform2f(p.halfTexel, c.htX = b.htX, c.htY = b.htY);
+        if (!sentValid || sent.cull != b.cull) {
+            if (b.cull) glEnable(GL_CULL_FACE);
+            else glDisable(GL_CULL_FACE);
+        }
+        if (!sentValid || sent.blend != b.blend) {
+            if (b.blend == 0) glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            else glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+            glBlendEquationSeparate(b.blend == 2 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
+        }
+        if (!sentValid || sent.tex != b.tex) {
+            glBindTexture(GL_TEXTURE_2D, b.tex);
+            setMode(b.tex, samp);
+        }
+        const GLuint vbo = b.buffer == 2 ? actorVbo_ : sceneVbo_;
+        if (vbo != boundVbo) {
+            glBindBuffer(GL_ARRAY_BUFFER, boundVbo = vbo);
+            pointVertex(0);
+        }
+        if (ranges.size() == 1) {
+            const GLuint ibo = b.buffer == 2 ? actorIbo_ : sceneIbo_;
+            if (ibo != boundIbo) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, boundIbo = ibo);
+            glDrawElements(GL_TRIANGLES, GLsizei(ranges[0].second), GL_UNSIGNED_INT,
+                           reinterpret_cast<void*>(size_t(ranges[0].first) * sizeof(uint32_t)));
+        } else {
+            const std::vector<uint32_t>& src = b.buffer == 2 ? actorIdx_ : g.sceneIdx;
+            std::vector<uint32_t>& out = g.stream;
+            out.clear();
+            for (auto [f, n] : ranges) out.insert(out.end(), src.begin() + f, src.begin() + f + n);
+            if (!g.streamIbo) glGenBuffers(1, &g.streamIbo);
+            if (g.streamIbo != boundIbo) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, boundIbo = g.streamIbo);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(out.size() * sizeof(uint32_t)), out.data(), GL_STREAM_DRAW);
+            glDrawElements(GL_TRIANGLES, GLsizei(out.size()), GL_UNSIGNED_INT, nullptr);
+        }
+        sent = b;
+        sentValid = true;
+        ranges.clear();
+        ++drawCalls_;
     };
-    (void)curVp;
 
-    GLuint boundVbo = 0, boundIbo = 0;
-    int32_t boundBase = -1;
-    bool cull = false;
-    glDisable(GL_CULL_FACE);
     auto pcSemi = [&](const GpuMesh& m) {
         return original && linearOriginal_ && (m.blend == Blend::Alpha || m.blend == Blend::Additive) &&
                (m.texture != white_ || m.textureAnim >= 0);
     };
     auto draw = [&](const GpuMesh& m, uint32_t tri = 0, uint32_t tris = UINT32_MAX, float ref = -1.0f) {
-        const bool big = m.vao & 0x80000000u;
-        const bool actor = (m.vao & 0x7fffffffu) == 2;
-        if (big && !(actor ? g.actorIbo32 : g.sceneIbo32)) return;  // no OES_element_index_uint: cannot address it
-        const GLuint vbo = actor ? actorVbo_ : sceneVbo_;
-        const GLuint ibo = big ? (actor ? g.actorIbo32 : g.sceneIbo32) : (actor ? actorIbo_ : sceneIbo_);
-        if (vbo != boundVbo) {
-            glBindBuffer(GL_ARRAY_BUFFER, boundVbo = vbo);
-            boundBase = -1;
-        }
-        if (ibo != boundIbo) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, boundIbo = ibo);
-        if (m.baseVertex != boundBase) pointVertex(size_t(boundBase = m.baseVertex));
-
+        Batch b;
         const glm::vec2 f = fog(m);
         const float alphaRef = m.blend == Blend::AlphaTest ? 0.5f : ref;
         const uint32_t additive = pcSemi(m) ? 3 : original && m.blend == Blend::Subtract ? 2 : m.blend == Blend::Additive || m.blend == Blend::Subtract;
         const bool uvClamp = !original && m.blend != Blend::Opaque && m.blend != Blend::AlphaTest && m.unitUv;
-        const uint32_t key = additive | (colorScale != 1.0f ? 4u : 0u) | (f.y > f.x ? 8u : 0u) | (alphaRef >= 0.0f ? 16u : 0u) | (uvClamp ? 32u : 0u);
-        const Prog3D* p = use(key, m.background && m.farClip > 0.0f ? vpBack : vp3);
-        if (f.y > f.x) glUniform2f(p->fog, f.x, f.y);
-        if (alphaRef >= 0.0f) glUniform1f(p->alphaRef, alphaRef);
-
-        if (m.twoSided == cull) {
-            cull = !m.twoSided;
-            if (cull) glEnable(GL_CULL_FACE);
-            else glDisable(GL_CULL_FACE);
-        }
+        b.key = additive | (colorScale != 1.0f ? 4u : 0u) | (f.y > f.x ? 8u : 0u) | (alphaRef >= 0.0f ? 16u : 0u) | (uvClamp ? 32u : 0u);
+        b.buffer = m.vao;
+        b.back = m.background && m.farClip > 0.0f;
+        b.cull = !m.twoSided;
+        if (f.y > f.x) b.fogX = f.x, b.fogY = f.y;
+        if (alphaRef >= 0.0f) b.alphaRef = alphaRef;
+        const bool pcSub = original && m.blend == Blend::Subtract;
+        b.blend = m.blend == Blend::Alpha || pcSub || pcSemi(m) ? 0 : m.blend == Blend::Subtract ? 2 : 1;
         GLuint tex = m.texture;
         if (m.textureAnim >= 0) {
             const GpuTexAnim& a = texAnims_[size_t(m.textureAnim)];
@@ -667,37 +700,35 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             tex = lt < 0 ? a.frames[(a.start + texTick_ / a.hold) % a.frames.size()]
                          : size_t(lt) < sceneTextures_.size() && sceneTextures_[size_t(lt)] ? sceneTextures_[size_t(lt)] : white_;
         }
-        tex = baked(tex, additive, texGamma);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        setMode(tex, samp);
+        b.tex = baked(tex, additive, texGamma);
         if (uvClamp) {
-            const auto sz = g.texSize[tex];
-            glUniform2f(p->halfTexel, 0.5f / float(std::max(sz.first, 1u)), 0.5f / float(std::max(sz.second, 1u)));
+            const auto sz = g.texSize[b.tex];
+            b.htX = 0.5f / float(std::max(sz.first, 1u)), b.htY = 0.5f / float(std::max(sz.second, 1u));
         }
-        const GLsizei count = GLsizei(std::min(m.indexCount - 3 * tri, 3 * tris));
-        const size_t first = size_t(m.firstIndex + 3 * tri);
-        if (big) glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, reinterpret_cast<void*>(first * sizeof(uint32_t)));
-        else glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, reinterpret_cast<void*>(first * sizeof(uint16_t)));
-        ++drawCalls_;
+        const uint32_t count = std::min(m.indexCount - 3 * tri, 3 * tris), first = m.firstIndex + 3 * tri;
+        ++items;
+        if (!(b == cur)) {
+            flush();
+            cur = b;
+        } else if (!ranges.empty() && ranges.back().first + ranges.back().second == first) {
+            ranges.back().second += count;  // contiguous with the last range: extend it
+            return;
+        }
+        ranges.emplace_back(first, count);
     };
 
     const bool pcOrder = original && linearOriginal_;
-    auto blended = [&](const GpuMesh* m, uint32_t tri = 0, uint32_t tris = UINT32_MAX, float ref = -1.0f) {
-        const bool pcSub = original && m->blend == Blend::Subtract;
-        if (m->blend == Blend::Alpha || pcSub || pcSemi(*m)) glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-        else glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
-        glBlendEquationSeparate(m->blend == Blend::Subtract && !pcSub ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
-        draw(*m, tri, tris, ref);
-    };
-    std::vector<const GpuMesh*> translucent;
-    std::vector<PcTri> tris;
+    static std::vector<const GpuMesh*> translucent;
+    static std::vector<PcTri> tris;
     for (const bool bg : {true, false}) {
+        flush();
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
         for (Blend pass : {Blend::Opaque, Blend::AlphaTest})
             for (const std::vector<GpuMesh>* list : {&meshes_, &actorMeshes_})
                 for (const GpuMesh& m : *list)
                     if (m.blend == pass && m.background == bg && shown(m)) draw(m);
+        flush();
         translucent.clear();
         for (const std::vector<GpuMesh>* list : {&meshes_, &actorMeshes_})
             for (const GpuMesh& m : *list)
@@ -708,7 +739,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         constexpr float kGreater0 = 0.5f / 255.0f;
         auto apart = [&](const GpuMesh& m) { return pcOrder && ((m.texture == white_ && m.textureAnim < 0) || m.late); };
         for (const GpuMesh* m : translucent)
-            if (pcOrder && m->texture == white_ && m->textureAnim < 0 && !m->late) blended(m, 0, UINT32_MAX, kGreater0);
+            if (pcOrder && m->texture == white_ && m->textureAnim < 0 && !m->late) draw(*m, 0, UINT32_MAX, kGreater0);
         tris.clear();
         const glm::vec4 zRow(view[0][2], view[1][2], view[2][2], view[3][2]);
         for (uint32_t i = 0; i < translucent.size(); ++i) {
@@ -716,9 +747,10 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             if (apart(m)) continue;
             for (uint32_t t = 0; t < m.tris.size(); ++t) tris.push_back({glm::dot(zRow, glm::vec4(m.tris[t], 1.0f)), i, t});
         }
-        drawPcSorted(tris, [&](uint32_t i, uint32_t t, uint32_t n) { blended(translucent[i], t, n); });
+        drawPcSorted(tris, [&](uint32_t i, uint32_t t, uint32_t n) { draw(*translucent[i], t, n); });
         for (const GpuMesh* m : translucent)
-            if (pcOrder && m->late) blended(m, 0, UINT32_MAX, kGreater0);
+            if (pcOrder && m->late) draw(*m, 0, UINT32_MAX, kGreater0);
+        flush();
         if (bg) {
             glDepthMask(GL_TRUE);
             glClear(GL_DEPTH_BUFFER_BIT);
@@ -732,6 +764,13 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glViewport(0, 0, w_, h_);
+    g.items += items;
+    g.profScene += SDL_GetTicksNS() - prof0;
+    if (g.profOn && ++g.profFrames >= 60) {
+        std::println(stderr, "gles2 prof: scene {:.2f} ms  actors upload {:.2f} ms  items {} -> batches {}",
+                     double(g.profScene) / 6e7, double(g.profActors) / 6e7, g.items / 60, drawCalls_);
+        g.profScene = g.profActors = g.items = g.profFrames = 0;
+    }
 }
 
 void Renderer::quad2D(uint32_t tex, uint32_t sampler, float x, float y, float w, float h,
