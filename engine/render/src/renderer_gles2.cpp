@@ -25,6 +25,7 @@
 #include <fstream>
 #include <print>
 #include <unordered_map>
+#include <functional>
 
 namespace bb::render {
 namespace {
@@ -188,11 +189,18 @@ struct State {
     std::vector<PcTri> tris;
     bool profOn = [] { const char* e = std::getenv("BBTIME_PROFILE"); return e && *e == '1'; }();
     uint64_t profScene = 0, profActors = 0, items = 0, profFrames = 0, profFlush = 0, profSort = 0, profZones = 0;
+    uint64_t brk[7] = {};  // batch breaks: texture, program, fog, alpha ref, cull/back/buffer, blend, vertex span
+    uint64_t spanSum = 0;  // vertices in [min,max] of the draws (Lima shades that whole range)
     GLint u2dTex = -1;
     struct Cpu { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; };
     std::unordered_map<GLuint, Cpu> cpu;                     // scene texture -> its texels (bleedTransparent applied)
     std::unordered_map<uint64_t, GLuint> bakes;              // (texture << 2 | kind) -> baked copy
     float bakeGamma = 1.0f;
+    // Texture atlas (scene textures up to 256 texels a side, 1024² pages with a 1-texel wrapped border): meshes whose
+    // UVs stay in [0, 1] draw from the page with remapped UVs, so the texture switches that split batches go away.
+    struct AtlasRect { GLuint page; uint16_t x, y, w, h; };
+    std::unordered_map<GLuint, AtlasRect> atlas;
+    std::vector<GLuint> pages;
 };
 State g;
 
@@ -455,6 +463,9 @@ GLuint baked(GLuint raw, uint32_t additive, float gamma) {
 
 void Renderer::freeScene() {
     dropBakes();
+    for (GLuint t : g.pages) g.cpu.erase(t), deleteTexture(t);
+    g.pages.clear();
+    g.atlas.clear();
     for (GLuint t : sceneTextures_) g.cpu.erase(t);
     for (GLuint t : sceneTextures_) deleteTexture(t);
     sceneTextures_.clear();
@@ -482,6 +493,43 @@ void Renderer::uploadScene(const Scene& scene) {
         sceneTextures_.push_back(gl);
         g.cpu.emplace(gl, std::move(c));
         if (scene.pcTexGamma != 1.0f) baked(gl, 0, scene.pcTexGamma);  // Original Fidelity's set, at load (no hitch)
+    }
+    static const bool noAtlas = std::getenv("BBTIME_NOATLAS") != nullptr;  // A/B check of the atlas
+    if (!noAtlas) {
+        constexpr uint32_t P = 1024, kMax = 256;
+        std::vector<GLuint> cand;
+        for (GLuint t : sceneTextures_)
+            if (t && !g.atlas.contains(t)) {
+                const State::Cpu& c = g.cpu.at(t);
+                if (c.w <= kMax && c.h <= kMax && std::ranges::find(cand, t) == cand.end()) cand.push_back(t);
+            }
+        std::ranges::stable_sort(cand, std::greater<>{}, [](GLuint t) { return g.cpu.at(t).h; });
+        std::vector<std::vector<uint8_t>> data;
+        uint32_t x = P, y = 0, shelf = 0;
+        for (GLuint t : cand) {
+            const State::Cpu& c = g.cpu.at(t);
+            const uint32_t tw = c.w + 2, th = c.h + 2;
+            if (x + tw > P) x = 0, y += shelf, shelf = 0;
+            if (data.empty() || y + th > P) data.emplace_back(size_t(P) * P * 4, uint8_t(0)), x = 0, y = 0, shelf = 0;
+            std::vector<uint8_t>& d = data.back();
+            for (uint32_t py = 0; py < th; ++py) {
+                const uint32_t sy = (py + c.h - 1) % c.h;  // border rows / columns = the opposite edge (GL_REPEAT)
+                for (uint32_t px = 0; px < tw; ++px) {
+                    const uint32_t sx = (px + c.w - 1) % c.w;
+                    std::memcpy(&d[(size_t(y + py) * P + x + px) * 4], &c.rgba[(size_t(sy) * c.w + sx) * 4], 4);
+                }
+            }
+            g.atlas[t] = {GLuint(data.size() - 1), uint16_t(x), uint16_t(y), uint16_t(c.w), uint16_t(c.h)};
+            x += tw, shelf = std::max(shelf, th);
+        }
+        for (std::vector<uint8_t>& d : data) {
+            const GLuint page = makeTexture(P, P, d.data(), true);
+            g.pages.push_back(page);
+            g.cpu.emplace(page, State::Cpu{P, P, std::move(d)});
+            if (scene.pcTexGamma != 1.0f) baked(page, 0, scene.pcTexGamma);
+        }
+        for (auto& [t, r] : g.atlas) r.page = g.pages[r.page];
+        std::println(stderr, "gles2: atlas {} textures in {} pages", g.atlas.size(), g.pages.size());
     }
     auto glTex = [&](int32_t i) { return i >= 0 && size_t(i) < sceneTextures_.size() && sceneTextures_[size_t(i)] ? sceneTextures_[size_t(i)] : white_; };
     for (const TextureAnim& a : scene.textureAnims) {
@@ -511,6 +559,22 @@ void Renderer::appendMeshes(std::span<const Mesh> in, uint32_t vao, std::vector<
     // the ones sharing a texture are contiguous in the buffers and go out as one draw; translucent meshes keep their
     // order (PC order / sorting) after them.
     static thread_local std::vector<uint32_t> order;
+    static thread_local std::vector<const State::AtlasRect*> rect;  // per mesh: drawn from the atlas page
+    static thread_local std::vector<GLuint> texKey;
+    rect.assign(in.size(), nullptr);
+    texKey.assign(in.size(), 0);
+    for (size_t i = 0; i < in.size(); ++i) {
+        const Mesh& m = in[i];
+        const bool texOk = m.texture >= 0 && size_t(m.texture) < sceneTextures_.size() && sceneTextures_[size_t(m.texture)];
+        texKey[i] = texOk ? sceneTextures_[size_t(m.texture)] : white_;
+        if (!texOk || m.textureAnim >= 0 || g.atlas.empty()) continue;
+        const auto it = g.atlas.find(texKey[i]);
+        if (it == g.atlas.end()) continue;
+        if (std::all_of(m.vertices.begin(), m.vertices.end(), [](const Vertex& v) {
+                return v.uv[0] >= -1e-4f && v.uv[0] <= 1.0001f && v.uv[1] >= -1e-4f && v.uv[1] <= 1.0001f;
+            }))
+            rect[i] = &it->second, texKey[i] = it->second.page;
+    }
     order.resize(in.size());
     for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
     static const bool noSort = std::getenv("BBTIME_NOSORT") != nullptr;  // A/B check of the grouping
@@ -520,25 +584,33 @@ void Renderer::appendMeshes(std::span<const Mesh> in, uint32_t vao, std::vector<
         const int ca = cls(a), cb = cls(b);
         if (ca != cb) return ca < cb;
         if (ca == 2 || noSort) return false;
-        return std::tie(a.background, a.texture, a.textureAnim, a.twoSided, a.fogEnd, a.farClip, a.zone) <
-               std::tie(b.background, b.texture, b.textureAnim, b.twoSided, b.fogEnd, b.farClip, b.zone);
+        return std::tie(a.background, texKey[x], a.textureAnim, a.twoSided, a.fogEnd, a.farClip, a.zone) <
+               std::tie(b.background, texKey[y], b.textureAnim, b.twoSided, b.fogEnd, b.farClip, b.zone);
     });
     for (const uint32_t oi : order) {
         const Mesh& m = in[oi];
         if (m.vertices.empty() || m.indices.empty()) continue;
         // GpuMesh::center is not read by this renderer (no per-vertex bounds pass), and unitUv only for translucent
         // meshes (drawScene's uvClamp): scanned for those alone, stopping at the first UV outside [0, 1].
-        const bool unitUv = m.blend != Blend::Opaque && m.blend != Blend::AlphaTest &&
+        const State::AtlasRect* r = rect[oi];
+        const bool unitUv = !r && m.blend != Blend::Opaque && m.blend != Blend::AlphaTest &&
                             std::all_of(m.vertices.begin(), m.vertices.end(), [](const Vertex& v) {
                                 return v.uv[0] >= -1e-4f && v.uv[0] <= 1.0001f && v.uv[1] >= -1e-4f && v.uv[1] <= 1.0001f;
                             });
         const bool texOk = m.texture >= 0 && size_t(m.texture) < sceneTextures_.size() && sceneTextures_[size_t(m.texture)];
         const bool animOk = m.textureAnim >= 0 && size_t(m.textureAnim) < texAnims_.size() && !texAnims_[size_t(m.textureAnim)].frames.empty();
         const uint32_t base = uint32_t(verts.size());
-        out.push_back({texOk ? sceneTextures_[size_t(m.texture)] : white_, m.blend, m.twoSided, int32_t(base),
+        out.push_back({r ? r->page : texOk ? sceneTextures_[size_t(m.texture)] : white_, m.blend, m.twoSided, int32_t(base),
                        uint32_t(idx.size()), uint32_t(m.indices.size()), glm::vec3(0.0f), vao,
-                       animOk ? m.textureAnim : -1, m.zone, m.late, m.background, m.farClip, m.fogEnd, triCentroids(m), unitUv});
+                       animOk ? m.textureAnim : -1, m.zone, m.late, m.background, m.farClip, m.fogEnd, triCentroids(m), unitUv, uint32_t(m.vertices.size())});
         verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
+        if (r) {  // texel (x+1, y+1) of the page is the texture's (0, 0): same texel centres, full-precision varyings
+            constexpr float inv = 1.0f / 1024.0f;
+            for (size_t k = base; k < verts.size(); ++k) {
+                verts[k].uv[0] = (float(r->x + 1) + verts[k].uv[0] * float(r->w)) * inv;
+                verts[k].uv[1] = (float(r->y + 1) + verts[k].uv[1] * float(r->h)) * inv;
+            }
+        }
         const size_t at = idx.size();
         idx.resize(at + m.indices.size());
         for (size_t i = 0; i < m.indices.size(); ++i) idx[at + i] = m.indices[i] + base;
@@ -641,8 +713,12 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     static std::vector<Cmd> cmds;
     cmds.clear();
     g.stream.clear();
+    // BBTIME_SPAN = most vertices a merged draw may span (0 = no limit).
+    static const uint32_t spanCap = [] { const char* e = std::getenv("BBTIME_SPAN"); return e ? uint32_t(std::atoi(e)) : 8192u; }();
+    uint32_t spanLo = 0, spanHi = 0;
     auto flush = [&] {
         if (ranges.empty()) return;
+        g.spanSum += spanHi - spanLo;
         if (ranges.size() == 1) {
             cmds.push_back({cur, 0, false, ranges[0].first, ranges[0].second});
         } else {
@@ -654,10 +730,17 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         ranges.clear();
     };
     auto mark = [&](uint8_t kind, bool arg) { cmds.push_back({Batch{}, kind, arg, 0, 0}); };
+    // Background layer in depth [0.5, 1], the scene in [0, 0.5]: the same result as clearing depth between them,
+    // without a second Lima job (flush + full colour reload). BBTIME_MIDCLEAR=1 restores the clear.
+    static const bool midClear = std::getenv("BBTIME_MIDCLEAR") != nullptr;
     auto exec = [&](const Cmd& cmd) {
         if (cmd.kind == 1) { glDisable(GL_BLEND); glDepthMask(GL_TRUE); return; }
         if (cmd.kind == 2) { glEnable(GL_BLEND); glDepthMask(cmd.stream ? GL_TRUE : GL_FALSE); return; }
-        if (cmd.kind == 3) { glDepthMask(GL_TRUE); glClear(GL_DEPTH_BUFFER_BIT); return; }
+        if (cmd.kind == 3) {
+            if (midClear) { glDepthMask(GL_TRUE); glClear(GL_DEPTH_BUFFER_BIT); }
+            else glDepthRangef(0.0f, 0.5f);  // the scene in front of every background depth: no mid-frame clear
+            return;
+        }
         const Batch& b = cmd.b;
         const Prog3D& p = program(b.key);
         if (p.prog != boundProg) glUseProgram(boundProg = p.prog);
@@ -734,12 +817,27 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         }
         const uint32_t count = std::min(m.indexCount - 3 * tri, 3 * tris), first = m.firstIndex + 3 * tri;
         ++items;
+        const uint32_t vLo = uint32_t(m.baseVertex), vHi = vLo + std::max(m.vertexCount, 1u);
         if (!(b == cur)) {
+            if (g.profOn && !ranges.empty()) {
+                const int why = b.tex != cur.tex ? 0 : b.key != cur.key ? 1 : b.fogX != cur.fogX || b.fogY != cur.fogY ? 2
+                              : b.alphaRef != cur.alphaRef ? 3 : b.blend != cur.blend ? 5 : 4;
+                ++g.brk[why];
+            }
             flush();
             cur = b;
+            spanLo = vLo, spanHi = vHi;
         } else if (!ranges.empty() && ranges.back().first + ranges.back().second == first) {
             ranges.back().second += count;  // contiguous with the last range: extend it
+            spanLo = std::min(spanLo, vLo), spanHi = std::max(spanHi, vHi);
             return;
+        } else if (spanCap && !ranges.empty() && std::max(spanHi, vHi) - std::min(spanLo, vLo) > spanCap) {
+            // Merging would make Lima shade (and allocate varyings for) every vertex in between: a new draw instead.
+            if (g.profOn) ++g.brk[6];
+            flush();
+            spanLo = vLo, spanHi = vHi;
+        } else {
+            spanLo = std::min(spanLo, vLo), spanHi = std::max(spanHi, vHi);
         }
         ranges.emplace_back(first, count);
     };
@@ -792,7 +890,9 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, boundIbo = g.streamIbo);
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(cap * sizeof(uint32_t)), g.stream.data(), GL_STREAM_DRAW);
         }
+        if (!midClear) glDepthRangef(0.5f, 1.0f);
         for (const Cmd& cmd : cmds) exec(cmd);
+        glDepthRangef(0.0f, 1.0f);
         g.profFlush += SDL_GetTicksNS() - pf0;
     }
     glBlendEquation(GL_FUNC_ADD);
@@ -809,6 +909,10 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         std::println(stderr, "gles2 prof: scene {:.2f} ms (zones {:.2f} gl {:.2f} sort+ {:.2f})  actors upload {:.2f} ms  items {} -> batches {}  tris {}",
                      double(g.profScene) / 6e7, double(g.profZones) / 6e7, double(g.profFlush) / 6e7, double(g.profSort) / 6e7,
                      double(g.profActors) / 6e7, g.items / 60, drawCalls_, tris.size());
+        std::println(stderr, "gles2 breaks/frame: tex {} prog {} fog {} aref {} state {} blend {} span {}  span verts/frame {}",
+                     g.brk[0] / 60, g.brk[1] / 60, g.brk[2] / 60, g.brk[3] / 60, g.brk[4] / 60, g.brk[5] / 60, g.brk[6] / 60, g.spanSum / 60);
+        for (uint64_t& v : g.brk) v = 0;
+        g.spanSum = 0;
         g.profScene = g.profActors = g.items = g.profFrames = g.profFlush = g.profSort = g.profZones = 0;
     }
 }

@@ -13,6 +13,9 @@ if [ ! -d ports/bbtime/lit/Datas/Bin ] && [ ! -d ports/bbtime/lit/Datas/BIN ]; t
     cp -a ports/bbtime-test/lit/Datas/. ports/bbtime/lit/Datas/ && echo "juego copiado desde bbtime-test"
 fi
 rm -f ports/bbtime/lit/Datas/COPIA-AQUI-TU-JUEGO.txt
+sh ports/bbtime/launch.sh --solo-entrada
+grep -n -A2 "Bugs Bunny Perdido" .local/clondiclon/ports/gamelist.xml | head -5
+ls -la ".local/clondiclon/ports/downloaded_images/" | grep -i bugs
 mv "$Z" "ports/bbtime-rc/rc-instalada-$(date +%Y%m%d%H%M).zip"
 ls -la ports/bbtime ".local/clondiclon/ports/" | head -30
 du -sh ports/bbtime

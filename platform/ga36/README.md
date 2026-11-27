@@ -87,6 +87,17 @@ coste del driver por llamada, no la Mali. Quedan picos sueltos de ~40 ms (`worst
 - Siguiente para LS01: acotar el rango de vértices de los lotes fusionados, quitar el `glClear` de profundidad a mitad
   de cuadro (rango de profundidad partido), menos cortes de lote por niebla.
 
+## rc5: atlas de texturas, 60 fps en todo lo medido
+
+- Lo que cortaba los lotes en LS01 era el cambio de textura (~195 cortes por cuadro). Las texturas de la escena de hasta
+  256 texels van a páginas de 1024² con borde de 1 texel replicado (como GL_REPEAT); las mallas con UV dentro de [0, 1]
+  dibujan desde la página con UV reescritas en la CPU (varyings a precisión completa, sin `fract` en mediump).
+  Captura QEMU idéntica (diferencia máxima 1/255). `BBTIME_NOATLAS=1` lo desactiva.
+- Fondo en profundidad [0.5, 1] y escena en [0, 0.5] en vez de un `glClear` de profundidad a mitad de cuadro
+  (`BBTIME_MIDCLEAR=1` lo restaura). `BBTIME_SPAN` limita el rango de vértices de un lote fusionado (sin efecto medible).
+- Medido (suave): LS01 236 → 84 llamadas, escena 9,5 → 3,7 ms, **59,7 fps** (peor cuadro 16,9 ms); L01A 22 llamadas,
+  59,7 fps; título 59,7 fps.
+
 ## Pendiente
 
 - Lima sí ofrece `npot` y `uint32 indices` en goodluckOS 0.1: el reescalado NPOT queda solo como respaldo.

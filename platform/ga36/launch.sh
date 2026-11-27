@@ -52,10 +52,12 @@ if [ -f "$es/gamelist.xml" ] && ! grep -q "$name.sh" "$es/gamelist.xml"; then
     pic=$(ls "$datas"/[Bb][Zz][Ee]/[Tt][Ii][Tt][Ll][Ee].[Bb][Mm][Pp] 2>/dev/null | head -n 1)
     [ -n "$pic" ] && cp "$pic" "$es/downloaded_images/$name.bmp"
     cp -p "$es/gamelist.xml" "$es/gamelist.xml.antes-bbtime.bak"
-    entry="  <game>\n    <path>./$name.sh</path>\n    <name>Bugs Bunny: Perdido en el Tiempo</name>\n    <desc>Bugs Bunny: Lost in Time (PC 1999) con el motor nativo bbtime, como el original: 640x480, 30 Hz. Requiere tu juego en ports/bbtime/lit/Datas.</desc>\n    <image>./downloaded_images/$name.bmp</image>\n  </game>\n</gameList>"
+    entry="  <game>\n    <path>./$name.sh</path>\n    <name>Bugs Bunny: Perdido en el Tiempo</name>\n    <desc>Bugs Bunny: Lost in Time (PC 1999) con el motor nativo bbtime: 640x480 como el original, 60 fps suave opcional. SELECT 2 s = opciones. Requiere tu juego en ports/bbtime/lit/Datas.</desc>\n    <image>./downloaded_images/$name.bmp</image>\n  </game>\n</gameList>"
     sed -i "s#</gameList>#$entry#" "$es/gamelist.xml"
     echo "entrada de EmulationStation agregada"
 fi
+# Installer: only the settings and the Ports entry (ports/bbtime/launch.sh --solo-entrada), no game.
+[ "${1:-}" = "--solo-entrada" ] && exit 0
 
 # The original saves next to bugs.exe are imported once (bbtime keeps its own copy in user/data/bbtime/saves/lit).
 import=""
