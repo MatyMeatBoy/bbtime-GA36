@@ -1,0 +1,4 @@
+*.sh text eol=lf
+*.puppy text eol=lf
+platform/ga36/*.ini text eol=lf
+platform/ga36/*.conf text eol=lf

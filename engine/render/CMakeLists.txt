@@ -1,6 +1,14 @@
 find_package(SDL3 REQUIRED CONFIG)
 find_package(glm REQUIRED CONFIG)
 find_package(PkgConfig REQUIRED)
+if(BBTIME_GA36)
+  # OpenGL ES 2.0 backend (renderer_gles2.cpp), linked straight to the device's libGLESv2.
+  pkg_check_modules(GLES2 REQUIRED IMPORTED_TARGET glesv2)
+  add_library(bb_render STATIC src/renderer_gles2.cpp src/camera.cpp src/bmp.cpp src/zones.cpp src/water_waves.cpp)
+  target_include_directories(bb_render PUBLIC include)
+  target_link_libraries(bb_render PUBLIC bb_core SDL3::SDL3 glm::glm PRIVATE PkgConfig::GLES2)
+  return()
+endif()
 pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy) # GL loader (libepoxy)
 
 add_library(bb_render STATIC src/renderer.cpp src/camera.cpp src/bmp.cpp src/zones.cpp src/water_waves.cpp)

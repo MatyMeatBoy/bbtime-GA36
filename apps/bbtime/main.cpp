@@ -2,7 +2,9 @@
 // Bugs Bunny: Lost in Time and Bugs Bunny & Taz: Time Busters.
 #include "bb/render/bmp.h"
 #include "bb/render/renderer.h"
+#ifndef BBTIME_NO_VULKAN
 #include "bb/render_vk/renderer.h"
+#endif
 #include "fixed_step.h"
 #include "level_hook.h"
 #include "music.h"
@@ -366,7 +368,13 @@ struct App {
     int mainSel = 0, optSel = 0, gameIdx = 0, levelSel = 0;
     int styleIdx = 0;                     // game whose look the collection menu wears (the last highlighted one)
     std::map<std::pair<std::string, int>, Game::Image> ttfCache;  // TB menu text images by {text, cell px}
+#ifdef BBTIME_GA36
+    // Handheld: the original's clean screen; BBTIME_OVERLAY=1 (or the gamepad's North button in menus) shows diagnostics.
+    bool running = true, overlay = [] { const char* e = std::getenv("BBTIME_OVERLAY"); return e && *e == '1'; }(),
+         fullscreen = false, vsync = true;
+#else
     bool running = true, overlay = true, fullscreen = false, vsync = true;
+#endif
     float extentFog = 0.0f;               // Enhanced draw distance of the level (enterLevel, drawDistance)
     bool helpKey = false;                 // LiT F1 pressed since the last tick (PadInput::help)
     bb::Scene scene;
@@ -2251,9 +2259,21 @@ int run(const std::optional<Args>& args) {
                 }
                 app.alpha = 1.0f, app.motion.sub = app.motion.steps;
             } else {
-                for (int n = step.advance(dt); n > 0; --n) app.tick(float(step.dt));
+                const int n = step.advance(dt);
+                for (int k = n; k > 0; --k) app.tick(float(step.dt));
                 app.alpha = step.alpha();
                 app.frameDt = float(std::min(dt, 0.25));
+#ifdef BBTIME_GA36
+                // Original Fidelity draws the tick's state (no interpolation), so a frame without a new tick would only
+                // repeat the last one: skip it and wait for the next tick. 30 drawn frames per second like bugs.exe,
+                // half the GPU work at the panel's 59.7 Hz. BBTIME_EVERY_FRAME=1 draws every refresh again.
+                static const bool everyFrame = [] { const char* e = std::getenv("BBTIME_EVERY_FRAME"); return e && *e == '1'; }();
+                if (n == 0 && frame > 0 && !everyFrame && app.s.fidelity == Fidelity::Original && args->screenshot.empty()) {
+                    const double wait = step.dt - step.acc;
+                    if (wait > 0.002) SDL_DelayNS(uint64_t((wait - 0.001) * 1e9));
+                    continue;
+                }
+#endif
             }
             if (app.screen == Screen::Main && app.mainSel < 2) musicIdx = app.mainSel; // highlighted game
             else if (app.screen == Screen::Game) musicIdx = app.gameIdx;
@@ -2310,7 +2330,8 @@ int run(const std::optional<Args>& args) {
                 app.tbPlay->world.speechEnded = !dev || !dev->musicPlaying();
             } else bbtime::playMusic(modded(track), modded(next), paused);
             app.draw();
-            if (!args->screenshot.empty() && ++frame >= args->frames) {
+            ++frame;
+            if (!args->screenshot.empty() && frame >= args->frames) {
                 const bool ok = app.r.screenshot(args->screenshot);
                 std::println("bbtime: screenshot {} {} (frame {:.2f} ms, app tick {}, LiT world ticks {})", args->screenshot.string(),
                              ok ? "written" : "FAILED", app.frameTime * 1000.0, app.simTick, app.play ? int(app.play->world.ticks) : -1);
@@ -2349,7 +2370,11 @@ int main(int argc, char** argv) {
         std::println(stderr, "SDL_Init: {}", SDL_GetError());
         return 1;
     }
+#ifdef BBTIME_NO_VULKAN
+    const int rc = run<bb::render::Renderer>(args);  // GLES2 handheld build (BBTIME_GA36): no Vulkan backend
+#else
     const int rc = args->vulkan ? run<bb::render_vk::Renderer>(args) : run<bb::render::Renderer>(args);
+#endif
     SDL_Quit();
     return rc;
 }

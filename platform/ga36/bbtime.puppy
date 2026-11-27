@@ -1,0 +1,6 @@
+[ENTRY]
+CATEGORY=Ports
+NAME=Bugs Bunny: Perdido en el Tiempo
+DESCRIPTION=Bugs Bunny: Lost in Time (PC 1999), motor nativo bbtime. Copia tu juego a ports/bbtime/lit/Datas
+COMMAND=/bin/sh /home/player/ports/bbtime/launch.sh
+TERMINAL=0
