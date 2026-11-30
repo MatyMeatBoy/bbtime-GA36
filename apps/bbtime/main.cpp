@@ -390,7 +390,7 @@ struct App {
     // between the 30 Hz ticks and a frame is drawn every refresh (the Enhanced lerp alone; GA36 / R36S option).
     bool smooth = false;     // GA36: settings.ini smooth (BBTIME_SMOOTH=0/1 overrides)
     uint64_t lastDrawn = 0;  // SDL ns of the last drawn frame (FPS counter, fps_cap)
-    bool menuOpen = false;   // GA36 extras menu (SELECT held 2 s): the simulation is paused while it is up
+    bool menuOpen = std::getenv("BBTIME_EXTRAS_MENU") != nullptr;  // GA36 extras menu (SELECT held 2 s): the simulation is paused while it is up
     int exSel = 0;
 #ifdef BBTIME_GA36
     static constexpr bool kExtrasApart = true;   // every Enhanced extra has its own toggle over Original Fidelity
@@ -960,6 +960,9 @@ struct App {
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             if (menuOpen) { exButton(e.gbutton.button); break; }
+            // GA36: in a level no pad button leaves it (SELECT / B are the game's, and SELECT held opens the extras
+            // menu); the way back to the collection menu is that menu's entry.
+            if (kExtrasApart && screen == Screen::Level) break;
             if (screen == Screen::Level && (play || tbPlay)) { // every other button is a game button (play.cpp)
                 if (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) menu(Action::Back);
                 break;
@@ -1496,7 +1499,7 @@ struct App {
 
     // GA36 extras menu: Original Fidelity plus the upstream / BBLIT-Remaster improvements, one by one. Kept in
     // settings.ini. SELECT held 2 s opens it; D-pad moves / changes, A changes, B / SELECT / START close.
-    static constexpr int kExItems = 10;
+    static constexpr int kExItems = 11;
     std::string exValue(int i) const {
         const auto yn = [](bool b) { return std::string(b ? "SI" : "NO"); };
         switch (i) {
@@ -1533,7 +1536,8 @@ struct App {
             args.cfg.fpsCap = caps[(k + 5 + dir) % 5];
             break;
         }
-        case 9: running = false; return;
+        case 9: menuOpen = false; if (screen == Screen::Level) leaveLevel(); else screen = Screen::Main; return;
+        case 10: running = false; return;
         }
         bbtime::Settings st = bbtime::loadSettings();
         st.fidelity = s.fidelity == Fidelity::Enhanced ? "enhanced" : "original";
@@ -1556,7 +1560,7 @@ struct App {
         static const char* const names[kExItems] = {"IMAGEN", "60 FPS SUAVE", "CAMARA STICK DERECHO", "AYUDA DE SALTO",
                                                     "DISTANCIA AMPLIADA", "LOGO DEL TITULO DELANTE",
                                                     "BUGS FUERA DE LA PIEDRA", "CONTADOR FPS", "LIMITE DE FPS (SUAVE)",
-                                                    "SALIR DEL JUEGO"};
+                                                    "VOLVER AL MENU DE BBTIME", "SALIR DEL JUEGO"};
         static const char* const help[kExItems] = {
             "ORIGINAL = PC 1999. MEJORADA = COLOR, FILTRO Y FOV DE BBTIME",
             "INTERPOLA ENTRE LOS 30 TICKS: UN CUADRO POR REFRESCO",
@@ -1567,6 +1571,7 @@ struct App {
             "BUGS NO SE HUNDE EN LAS PIEDRAS QUE EMPUJA",
             "FPS Y DATOS DEL RENDER ARRIBA A LA IZQUIERDA",
             "TOPE DE CUADROS CON 60 FPS SUAVE: PAREJO MEJOR QUE IRREGULAR",
+            "MENU DE JUEGOS DE BBTIME (LOST IN TIME / TIME BUSTERS)",
             "VUELVE A EMULATIONSTATION"};
         const int sc = std::max(1, r.height() / 240);
         const float W = float(r.width()), H = float(r.height()), lh = float(11 * sc), x0 = W * 0.08f, y0 = H * 0.16f;
@@ -1575,7 +1580,7 @@ struct App {
         r.drawRect(W * 0.04f, H * 0.06f, W * 0.92f, H * 0.88f, kShade);
         r.drawText(x0, H * 0.09f, sc, "OPCIONES   B / SELECT CIERRA", kVal);
         for (int i = 0; i < kExItems; ++i) {
-            const float y = y0 + lh * float(i) * 1.5f;
+            const float y = y0 + lh * float(i) * 1.3f;
             if (i == exSel) r.drawRect(x0 - float(4 * sc), y - float(2 * sc), W * 0.84f + float(8 * sc), lh + float(2 * sc), kBar);
             r.drawText(x0, y, sc, names[i], i == exSel ? kText : kDim);
             const std::string v = exValue(i);

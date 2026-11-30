@@ -355,8 +355,14 @@ std::string Renderer::init(const WindowConfig& cfg) {
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL;
     if (cfg.fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
     if (cfg.hidden) flags |= SDL_WINDOW_HIDDEN;
-    for (int depth : {24, 16}) {
+    // MSAA (settings.ini msaa; R36S Mali-G31: 4x on a tiler is close to free), else without; 24-bit depth, else 16.
+    int samples = 0;
+    for (int attempt = 0; attempt < 4 && !glContext_; ++attempt) {
+        const int depth = attempt % 2 ? 16 : 24;
+        samples = attempt < 2 ? std::max(cfg.msaaSamples, 0) : 0;
         SDL_GL_ResetAttributes();
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, samples > 0 ? 1 : 0);
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, samples);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -374,7 +380,7 @@ std::string Renderer::init(const WindowConfig& cfg) {
     }
     if (!glContext_) return std::string("cannot create OpenGL ES 2.0 context: ") + SDL_GetError();
     SDL_GL_MakeCurrent(window_, SDL_GLContext(glContext_));
-    msaaSamples_ = 0;
+    msaaSamples_ = samples;
 
     vendor_ = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
     rendererName_ = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
