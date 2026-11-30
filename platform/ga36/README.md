@@ -125,7 +125,8 @@ coste del driver por llamada, no la Mali. Quedan picos sueltos de ~40 ms (`worst
 - Medido: el tirón desaparece; solo quedan los 2–3 primeros cuadros del nivel, bajo el fundido de entrada.
 - Recuadro de cargar / partida nueva cortado por la izquierda: el panel (plantilla 1269, x −1160..1160 a z 2000) sale
   de la habitación del título (pared izquierda en x −1009) y la pared tapa ~30 px tanto con la profundidad lineal del
-  PC como con la real, así que el original debería verse igual. Sin cambios por ahora.
+  PC como con la real, así que el original debería verse igual. rc10: opción "RECUADRO DE PARTIDAS ENTERO" (sí por
+  defecto, `title_panel`): el panel se dibuja al 72 % de su profundidad, mismo sitio en pantalla, delante de la pared.
 
 ## Pendiente
 

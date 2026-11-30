@@ -1499,7 +1499,7 @@ struct App {
 
     // GA36 extras menu: Original Fidelity plus the upstream / BBLIT-Remaster improvements, one by one. Kept in
     // settings.ini. SELECT held 2 s opens it; D-pad moves / changes, A changes, B / SELECT / START close.
-    static constexpr int kExItems = 11;
+    static constexpr int kExItems = 12;
     std::string exValue(int i) const {
         const auto yn = [](bool b) { return std::string(b ? "SI" : "NO"); };
         switch (i) {
@@ -1509,9 +1509,10 @@ struct App {
         case 3: return args.cfg.jumpBuffer ? std::format("{} TICKS", args.cfg.jumpBuffer) : "NO";
         case 4: return yn(args.cfg.farDraw);
         case 5: return yn(args.cfg.titleLogo < 100);
-        case 6: return yn(args.cfg.pushR > 0);
-        case 7: return yn(overlay);
-        case 8: return std::format("{} FPS", args.cfg.fpsCap);
+        case 6: return yn(args.cfg.titlePanel);
+        case 7: return yn(args.cfg.pushR > 0);
+        case 8: return yn(overlay);
+        case 9: return std::format("{} FPS", args.cfg.fpsCap);
         default: return "";
         }
     }
@@ -1527,23 +1528,24 @@ struct App {
         case 3: args.cfg.jumpBuffer = (args.cfg.jumpBuffer / 2 * 2 + 10 + 2 * dir) % 10; break;
         case 4: args.cfg.farDraw = !args.cfg.farDraw; break;
         case 5: args.cfg.titleLogo = args.cfg.titleLogo < 100 ? 100 : 85; break;
-        case 6: args.cfg.pushR = args.cfg.pushR > 0 ? 0 : 50; break;
-        case 7: overlay = !overlay; return;
-        case 8: {
+        case 6: args.cfg.titlePanel = !args.cfg.titlePanel; break;
+        case 7: args.cfg.pushR = args.cfg.pushR > 0 ? 0 : 50; break;
+        case 8: overlay = !overlay; return;
+        case 9: {
             static constexpr int caps[] = {30, 40, 45, 50, 60};
             int k = 0;
             while (k < 4 && caps[k] < args.cfg.fpsCap) ++k;
             args.cfg.fpsCap = caps[(k + 5 + dir) % 5];
             break;
         }
-        case 9: menuOpen = false; if (screen == Screen::Level) leaveLevel(); else screen = Screen::Main; return;
-        case 10: running = false; return;
+        case 10: menuOpen = false; if (screen == Screen::Level) leaveLevel(); else screen = Screen::Main; return;
+        case 11: running = false; return;
         }
         bbtime::Settings st = bbtime::loadSettings();
         st.fidelity = s.fidelity == Fidelity::Enhanced ? "enhanced" : "original";
         st.smooth = smooth, st.stickCamera = args.cfg.stickCamera, st.cameraInvert = args.cfg.cameraInvert;
         st.jumpBuffer = args.cfg.jumpBuffer, st.farDraw = args.cfg.farDraw, st.titleLogo = args.cfg.titleLogo;
-        st.pushR = args.cfg.pushR, st.fpsCap = args.cfg.fpsCap;
+        st.pushR = args.cfg.pushR, st.fpsCap = args.cfg.fpsCap, st.titlePanel = args.cfg.titlePanel;
         if (const std::string err = bbtime::saveSettings(st); !err.empty()) std::println(stderr, "bbtime: {}", err);
     }
     void exButton(uint8_t b) {
@@ -1558,7 +1560,7 @@ struct App {
     }
     void drawExtrasMenu() {
         static const char* const names[kExItems] = {"IMAGEN", "60 FPS SUAVE", "CAMARA STICK DERECHO", "AYUDA DE SALTO",
-                                                    "DISTANCIA AMPLIADA", "LOGO DEL TITULO DELANTE",
+                                                    "DISTANCIA AMPLIADA", "LOGO DEL TITULO DELANTE", "RECUADRO DE PARTIDAS ENTERO",
                                                     "BUGS FUERA DE LA PIEDRA", "CONTADOR FPS", "LIMITE DE FPS (SUAVE)",
                                                     "VOLVER AL MENU DE BBTIME", "SALIR DEL JUEGO"};
         static const char* const help[kExItems] = {
@@ -1568,6 +1570,7 @@ struct App {
             "GUARDA EL SALTO PULSADO JUSTO ANTES DE CAER",
             "MAS SALAS Y OBJETOS LEJANOS, CIELO DE FONDO (MAS LENTO)",
             "EL LOGO NO QUEDA CORTADO POR LA ZANAHORIA",
+            "LA PARED DEL TITULO NO TAPA EL BORDE IZQUIERDO DEL RECUADRO",
             "BUGS NO SE HUNDE EN LAS PIEDRAS QUE EMPUJA",
             "FPS Y DATOS DEL RENDER ARRIBA A LA IZQUIERDA",
             "TOPE DE CUADROS CON 60 FPS SUAVE: PAREJO MEJOR QUE IRREGULAR",
@@ -1760,6 +1763,10 @@ struct App {
                 // position. TITLE logo (template entity 20, z -2160..-2120): drawn at title_logo % of its depth toward the
                 // eye (same screen place), ahead of the time machine's carrot (to -2062), which cut through it. Not while
                 // the menu's slot panel (entity 1269, z -2000) is up: it covers the logo there, as in the exe.
+                if (ex(args.cfg.titlePanel) && litLevel == 0 && a.entityId == 1269)  // see Settings::titlePanel
+                    moved([&](bb::Vertex& v) {
+                        for (int j = 0; j < 3; ++j) v.pos[j] = eye[j] + (v.pos[j] - eye[j]) * 0.72f;
+                    });
                 if (ex(true) && litLevel == 0 && a.entityId == 20 && args.cfg.titleLogo < 100 &&
                     std::ranges::none_of(play->world.actors, [](const bb::game::LitActor& o) { return o.entityId == 1269 && !o.dead; })) {
                     const float k = float(args.cfg.titleLogo) / 100.0f;

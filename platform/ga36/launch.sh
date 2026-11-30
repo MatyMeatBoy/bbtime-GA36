@@ -40,7 +40,7 @@ if [ ! -f "$ini" ]; then
     echo "settings.ini creado (lit_language=${lang:-0})"
 fi
 # Installs from rc1-rc3: add the extras keys they lack (menu: hold SELECT 2 s).
-for kv in "smooth = true" "far_draw = false" "stick_camera = false" "camera_invert = false" "jump_buffer = 0" "title_logo = 100" "push_r = 0" "fps_cap = 60"; do
+for kv in "smooth = true" "far_draw = false" "stick_camera = false" "camera_invert = false" "jump_buffer = 0" "title_logo = 100" "push_r = 0" "fps_cap = 60" "title_panel = true"; do
     grep -q "^${kv%% *} " "$ini" || echo "$kv" >> "$ini"
 done
 

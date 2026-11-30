@@ -64,6 +64,10 @@ struct Settings {
     int fpsCap = 60;  // with smooth: frames per second at most (30, 40, 45, 50, 60; vsync caps at the panel's rate)
     int titleLogo = 85;
     int pushR = 50;
+    // title_panel: the TITLE save-slot panel (entity 1269, x -1160..1160 at depth 2000) is wider than the room, whose
+    // left wall (x -1009) covers its left ~30 px in the exe too; drawn at 72 % of its depth (same screen place) it stays
+    // whole in front of the wall.
+    bool titlePanel = true;
     // music_volume = LiT config.pc +0x34 (pause menu steps: 0, 50..100 by 5; below 50 the exe starts no music), played
     // at litMusicGain; sfx_volume = +0x30 (0..100 by 10, linear).
     int musicVolume = 100, sfxVolume = 100; // 0..100
