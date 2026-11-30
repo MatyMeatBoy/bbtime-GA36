@@ -114,6 +114,19 @@ coste del driver por llamada, no la Mali. Quedan picos sueltos de ~40 ms (`worst
   L05c, CC5A, L03A2, LS01, L01A **59,7 fps** (peor cuadro 16,9–22 ms). QEMU: misma imagen salvo lo animado.
 - El mismo motor va en la R36S beta2.
 
+## rc9: sin tirones a mitad de partida
+
+- `BBTIME_PROFILE=1` imprime `hitch:` por cada cuadro de más de 40 ms, repartido en tick / música / dibujo / present
+  (`usb/tirones.sh`). L02A1, L02C1 y L03A tenían ~85 ms de dibujo en el tick ~132: la primera cara translúcida cocía
+  la página 1024² del atlas en modo semitransparente PC (kind 3) sobre la marcha.
+- Las texturas que Original va a usar se cuecen al cargar el nivel (páginas del atlas en los tres modos, escena,
+  translúcidas y sus animaciones; ~110 ms en QEMU, dentro de la carga), y los 16 programas (aditivo × niebla × alpha
+  test) se compilan al iniciar.
+- Medido: el tirón desaparece; solo quedan los 2–3 primeros cuadros del nivel, bajo el fundido de entrada.
+- Recuadro de cargar / partida nueva cortado por la izquierda: el panel (plantilla 1269, x −1160..1160 a z 2000) sale
+  de la habitación del título (pared izquierda en x −1009) y la pared tapa ~30 px tanto con la profundidad lineal del
+  PC como con la real, así que el original debería verse igual. Sin cambios por ahora.
+
 ## Pendiente
 
 - Lima sí ofrece `npot` y `uint32 indices` en goodluckOS 0.1: el reescalado NPOT queda solo como respaldo.

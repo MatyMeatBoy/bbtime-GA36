@@ -277,6 +277,7 @@ const Prog3D& program(uint32_t key) {
     const std::string defs = std::format("#define ADDITIVE {}\n#define SCALE {}\n#define FOG {}\n#define ALPHATEST {}\n#define UVCLAMP {}\n",
                                          key & 3, (key >> 2) & 1, (key >> 3) & 1, (key >> 4) & 1, (key >> 5) & 1);
     Prog3D p;
+    if (g.profOn) std::println(stderr, "gles2 program: key {}", key);
     p.prog = link(kVs3D, defs + kFs3D);
     p.viewProj = glGetUniformLocation(p.prog, "uViewProj");
     p.view = glGetUniformLocation(p.prog, "uView");
@@ -426,8 +427,8 @@ std::string Renderer::init(const WindowConfig& cfg) {
     glUseProgram(prog2D_);
     glUniform1i(g.u2dTex, 0);
     // The common Original Fidelity programs up front: no shader compile hitch on the first level.
-    for (uint32_t k : {0u, 1u << 3, 1u << 4, (1u << 4) | (1u << 3), 1u, 1u | (1u << 3), 3u, 3u | (1u << 3), 3u | (1u << 4), 3u | (1u << 4) | (1u << 3), 2u, 2u | (1u << 3)})
-        program(k);
+    for (uint32_t add = 0; add < 4; ++add)  // every additive mode x fog x alpha test (16 programs)
+        for (uint32_t k : {0u, 8u, 16u, 24u}) program(add | k);
 
     sampNearest_ = kNearestRepeat;
     sampLinear_ = kLinearRepeat;
@@ -491,6 +492,7 @@ GLuint baked(GLuint raw, uint32_t additive, float gamma) {
     }
     const GLuint t = makeTexture(src->second.w, src->second.h, px.data(), true);
     g.bakes.emplace(key, t);
+    if (g.profOn) std::println(stderr, "gles2 bake: texture {} {}x{} kind {}", raw, src->second.w, src->second.h, kind);
     return t;
 }
 
@@ -583,6 +585,23 @@ void Renderer::uploadScene(const Scene& scene) {
     zones_ = scene.zones;
     upload(1, sceneVbo_, sceneIbo_, verts, idx, GL_STATIC_DRAW);
     g.sceneVerts = verts;
+    // Bake now, while the level loads, what Original Fidelity will sample: a first-use bake of the 1024² atlas page in
+    // the PC semi-transparent mode (kind 3) cost ~80 ms in the middle of play on the GA36 (the first translucent face).
+    {
+        const uint64_t t0 = SDL_GetTicksNS();
+        const float gm = texGamma_;
+        for (GLuint pg : g.pages) baked(pg, 0, gm), baked(pg, 2, gm), baked(pg, 3, gm);
+        for (GLuint t : sceneTextures_) if (t) baked(t, 0, gm);
+        for (const GpuMesh& m : meshes_) {
+            const uint32_t kind = linearOriginal_ && (m.blend == Blend::Alpha || m.blend == Blend::Additive) ? 3
+                                : m.blend == Blend::Subtract ? 2 : 0;
+            if (!kind) continue;
+            if (m.texture != white_) baked(m.texture, kind, gm);
+            if (m.textureAnim >= 0 && size_t(m.textureAnim) < texAnims_.size())
+                for (GLuint f : texAnims_[size_t(m.textureAnim)].frames) baked(f, kind, gm);
+        }
+        if (g.profOn) std::println(stderr, "gles2: prebake {} textures in {:.1f} ms", g.bakes.size(), double(SDL_GetTicksNS() - t0) / 1e6);
+    }
     g.fogTmp.assign(verts.size(), 0.0f);
     for (const GpuMesh& m : meshes_) std::fill_n(g.fogTmp.begin() + m.baseVertex, m.vertexCount, m.fogEnd);
     uploadFog(g.sceneFog, g.fogTmp, GL_STATIC_DRAW);
@@ -729,7 +748,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     const uint64_t profZ = SDL_GetTicksNS();
     const bool zoned = walkZones(zones_, vp3, zoneView_, zoneTable_, zoneDrawn_);
     g.profZones += SDL_GetTicksNS() - profZ;
-    auto shown = [&](const GpuMesh& m) { return !zoned || m.zone < 0 || zoneDrawn_[size_t(m.zone)]; };
+    auto shown = [&](const GpuMesh& m) { return (!zoned || m.zone < 0 || zoneDrawn_[size_t(m.zone)]); };
     const bool pcLit = original && linearOriginal_;
     const bool meshFog = original;
     const glm::mat4 vpBack = projection(s.vfovRad(), float(vp.w) / float(vp.h), s.zNear, std::max(s.zFar, 64000.0f)) * view;

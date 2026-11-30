@@ -2360,6 +2360,8 @@ int run(const std::optional<Args>& args) {
         bb::FixedStep step;
         struct Prof { bool on = false; uint64_t since = 0, lastFrame = 0, frames = 0, ticks = 0, tick = 0, draw = 0, present = 0, worst = 0; };
         Prof prof{.on = std::getenv("BBTIME_PROFILE") && *std::getenv("BBTIME_PROFILE") == '1', .since = SDL_GetTicksNS(), .lastFrame = SDL_GetTicksNS()};
+        uint64_t hitchTick = 0;  // this frame's tick time and count (BBTIME_PROFILE hitch lines)
+        int hitchTicks = 0;
         if (const char* m = std::getenv("BBTIME_MOTION"); m && std::strchr(m, ':')) {  // see App::MotionTrace
             app.motion.steps = std::max(1, std::atoi(m));
             app.motion.f = std::fopen(std::strchr(m, ':') + 1, "w");
@@ -2409,7 +2411,8 @@ int run(const std::optional<Args>& args) {
                 const int n = app.menuOpen ? (step.advance(dt), 0) : step.advance(dt);  // extras menu: paused
                 const uint64_t tickT0 = SDL_GetTicksNS();
                 for (int k = n; k > 0; --k) app.tick(float(step.dt));
-                prof.tick += SDL_GetTicksNS() - tickT0;
+                hitchTick = SDL_GetTicksNS() - tickT0, hitchTicks = n;
+                prof.tick += hitchTick;
                 prof.ticks += uint64_t(n);
                 if (!app.menuOpen) app.alpha = step.alpha();
                 app.frameDt = float(std::min(dt, 0.25));
@@ -2431,6 +2434,7 @@ int run(const std::optional<Args>& args) {
                 app.lastDrawn = t;
                 app.frameTime += (fdt - app.frameTime) * 0.05;
             }
+            const uint64_t musicT0 = SDL_GetTicksNS();
             if (app.screen == Screen::Main && app.mainSel < 2) musicIdx = app.mainSel; // highlighted game
             else if (app.screen == Screen::Game) musicIdx = app.gameIdx;
             fs::path track, next;  // menu: highlighted game's track; levels: LitWorld::music (zone table) / TB action 126
@@ -2487,7 +2491,8 @@ int run(const std::optional<Args>& args) {
             } else bbtime::playMusic(modded(track), modded(next), paused);
             const uint64_t drawT0 = SDL_GetTicksNS();
             app.draw();
-            prof.draw += SDL_GetTicksNS() - drawT0;
+            const uint64_t drawNs = SDL_GetTicksNS() - drawT0;
+            prof.draw += drawNs;
             ++frame;
             if (!args->screenshot.empty() && frame >= args->frames) {
                 const bool ok = app.r.screenshot(args->screenshot);
@@ -2499,6 +2504,12 @@ int run(const std::optional<Args>& args) {
             app.r.present();
             const uint64_t frameEnd = SDL_GetTicksNS();
             prof.present += frameEnd - presentT0;
+            if (prof.on && frameEnd - prof.lastFrame > 40'000'000ull)  // BBTIME_PROFILE: where a long frame went, ms
+                std::println(stderr, "hitch: {:.1f} ms  tick {:.1f} ({} ticks)  music {:.1f}  draw {:.1f}  present {:.1f}  level {}",
+                             double(frameEnd - prof.lastFrame) / 1e6, double(hitchTick) / 1e6, hitchTicks,
+                             double(drawT0 - musicT0) / 1e6, double(drawNs) / 1e6, double(frameEnd - presentT0) / 1e6,
+                             app.play ? int(app.play->world.ticks) : -1);
+            hitchTick = 0, hitchTicks = 0;
             prof.worst = std::max(prof.worst, frameEnd - prof.lastFrame);
             prof.lastFrame = frameEnd;
             ++prof.frames;
