@@ -46,6 +46,79 @@ using bb::render::Fidelity;
 using bbtime::ActorPrev, bbtime::lerpAngle, bbtime::lerpRoot;
 
 namespace {
+// Handheld builds (GA36 / R36S, Nintendo-style labels: bottom B, right A, top X, left Y): the printed name of joystick
+// button n in the joyMap numbering (play.cpp kJoyButtons: 0 north, 1 east, 2 south, 3 west, 4 L1, 5 R1, 6 R2, 7 L2,
+// 8 Select, 9 Start).
+// pad_labels: 0 the console's own (R36S / GA36, Nintendo style), 1 PlayStation (Spanish / English names: the game
+// font has no symbols), 2 Xbox. The positions stay the PS1 ones (bottom jump, left kick, right crouch, top look).
+constexpr const char* kPadLabelSets[4][16] = {
+    {"X", "A", "B", "Y", "L1", "R1", "R2", "L2", "SELECT", "START", "L3", "R3", "MENU", "", "", ""},
+    {"TRIANGULO", "CIRCULO", "EQUIS", "CUADRADO", "L1", "R1", "R2", "L2", "SELECT", "START", "L3", "R3", "PS", "", "", ""},
+    {"TRIANGLE", "CIRCLE", "CROSS", "SQUARE", "L1", "R1", "R2", "L2", "SELECT", "START", "L3", "R3", "PS", "", "", ""},
+    {"Y", "B", "A", "X", "LB", "RB", "RT", "LT", "BACK", "START", "LS", "RS", "XBOX", "", "", ""}};
+const char* const* padLabels(int set, int language) { return kPadLabelSets[set == 1 ? (language == 3 ? 1 : 2) : set == 2 ? 3 : 0]; }
+
+// Handheld builds: the level's overlay texts name the console's buttons instead of PC keys. The text block is a u16
+// offset table (its first entry = its size) and the scripts; it is rewritten with the table remapped. Help screen
+// lines: "F1 x" -> "SELECT x" (SELECT tapped = F1), "Esc x" -> "START x" (START = Esc in levels), "Intro / Enter /
+// Entree x" -> "B x" (the ✕ button), the "F2" / "F3" lines (sound / music keys, not on the pad) emptied, "F4 x" ->
+// "SELECT 2s x" (the options menu has the quit entry); the title's PRESS ENTER (each shipped language's word) -> START.
+void padTexts(std::vector<uint8_t>& ov, const char* const* lab) {
+    if (ov.size() < 2) return;
+    const size_t table = size_t(ov[0] | ov[1] << 8);
+    if (table < 2 || table > ov.size() || table % 2) return;
+    struct Rule { std::string_view from; std::string to; bool lineStart, dropLine; };
+    const std::string sel = lab[8], start = lab[9], cross = lab[2];
+    std::string startLower = start;
+    for (size_t i = 1; i < startLower.size(); ++i) startLower[i] = char(std::tolower(uint8_t(startLower[i])));
+    const Rule kRules[] = {
+        {"F1 ", sel + " ", true, false}, {"F2 ", "", true, true}, {"F3 ", "", true, true}, {"F4 ", sel + " 2s ", true, false},
+        {"Esc ", start + " ", true, false}, {"Echap ", start + " ", true, false}, {"\xc9" "chap ", start + " ", true, false},
+        {"Intro ", cross + " ", true, false}, {"Enter ", cross + " ", true, false}, {"Return ", cross + " ", true, false},
+        {"Entr\xe9" "e ", cross + " ", true, false}, {"Entree ", cross + " ", true, false},
+        {"INTRO", start, false, false}, {"Intro", startLower, false, false}, {"ENTER", start, false, false},
+        {"Enter", startLower, false, false}, {"ENTR\xc9" "E", start, false, false}, {"Entr\xe9" "e", startLower, false, false},
+        {"ENTREE", start, false, false}};
+    std::vector<uint8_t> out(ov.begin(), ov.begin() + ptrdiff_t(table));
+    std::vector<uint32_t> map(ov.size() + 1, 0);
+    // A key word counts at the start of a line: the script start or right after a '>' command and its spaces.
+    auto lineStart = [&](size_t p) {
+        size_t q = p;
+        while (q > table && ov[q - 1] == ' ') --q;
+        if (q == table || ov[q - 1] == 0) return true;
+        size_t c = q;
+        while (c > table && ov[c - 1] != ' ' && ov[c - 1] != 0) --c;
+        return ov[c] == '>';
+    };
+    for (size_t p = table; p < ov.size();) {
+        map[p] = uint32_t(out.size());
+        bool done = false;
+        for (const Rule& r : kRules) {
+            if (p + r.from.size() > ov.size() || std::memcmp(&ov[p], r.from.data(), r.from.size()) != 0) continue;
+            if (r.lineStart && !lineStart(p)) continue;
+            if (!r.lineStart && ((p > table && std::isalpha(ov[p - 1])) ||
+                                 (p + r.from.size() < ov.size() && std::isalpha(ov[p + r.from.size()]))))
+                continue;  // a whole word ("Introduce" stays)
+            size_t end = p + r.from.size();
+            if (r.dropLine)  // up to the line end (CR LF), the script end or the next " >" command
+                while (end < ov.size() && ov[end] != 0 && ov[end] != 13 && ov[end] != 10 &&
+                       !(ov[end] == '>' && ov[end - 1] == ' '))
+                    ++end;
+            for (size_t k = p + 1; k < end; ++k) map[k] = uint32_t(out.size());
+            out.insert(out.end(), r.to.begin(), r.to.end());
+            p = end, done = true;
+            break;
+        }
+        if (!done) out.push_back(ov[p++]);
+    }
+    map[ov.size()] = uint32_t(out.size());
+    for (size_t i = 2; i + 1 < table; i += 2) {
+        const size_t o = size_t(ov[i] | ov[i + 1] << 8);
+        const uint32_t n = o <= ov.size() && o >= table ? map[o] : uint32_t(o);
+        out[i] = uint8_t(n), out[i + 1] = uint8_t(n >> 8);
+    }
+    ov = std::move(out);
+}
 
 constexpr uint8_t kWhite[4] = {255, 255, 255, 255};
 constexpr uint8_t kRed[4] = {255, 60, 60, 255};
@@ -378,6 +451,7 @@ struct App {
 #endif
     float extentFog = 0.0f;               // Enhanced draw distance of the level (enterLevel, drawDistance)
     bool helpKey = false;                 // LiT F1 pressed since the last tick (PadInput::help)
+    uint64_t selectDown = 0;              // handheld: when SELECT went down in a level (a tap < 0.6 s = F1)
     bb::Scene scene;
     size_t sceneTris = 0;
     float moveSpeed = 8.0f; // units per second, scaled to the scene in enterLevel()
@@ -549,9 +623,12 @@ struct App {
     Game& game() { return games[gameIdx]; }
 
     // globals: GAME_DATA carried over a level change (LiT G persists across levels, GAMEPLAY §1.2).
+    uint64_t loadWorld = 0;  // BBTIME_PROFILE: ns in LitWorld::load of the level being entered
     void enterLevel(const std::string& level, const std::array<uint8_t, 256>* globals = nullptr) {
         bb::BzeFile bze;
+        const uint64_t loadT0 = SDL_GetTicksNS();
         scene = bb::loadLevelScene(game().id, game().root, level, &bze, bbtime::loadSettings().tbBrightness);  // TB Video page
+        const uint64_t loadT1 = SDL_GetTicksNS();
         freeFont();
         actorAnim.assign(scene.actors.size(), {});
         if (play) litCheckpoint = {play->world.checkpoint(), play->world.checkpointYaw()};  // exe globals 0x4b2460..
@@ -563,6 +640,7 @@ struct App {
         if (game().id == GameId::LostInTime && !scene.placeholder) {
             try {
                 bb::game::LitWorld w = bb::game::LitWorld::load(bze, &scene, uint8_t(args.cfg.litLanguage));
+                loadWorld = SDL_GetTicksNS() - loadT1;
                 w.carryCheckpoint(litCheckpoint.first, litCheckpoint.second);
                 // Debug: BBTIME_LIT_START="x,y,z" (PS1 units) places Bugs there in the first LiT level entered
                 // (smoke screenshots of far-away spots such as level exits); later levels start normally.
@@ -616,6 +694,19 @@ struct App {
                         w.keyCodes[n] = bbtime::dikOf(SDL_GetScancodeFromName(b->second.substr(0, b->second.find(',')).c_str()));
                     }
                 w.joystick = pad != nullptr;  // config use-joystick: on with a connected gamepad (">DJ" adds "/Button<n>")
+                if (kExtrasApart) {  // the console's buttons in the texts (help screen, prompts, PRESS ENTER)
+                    litOverlayRaw = w.overlayText;
+                    applyPadLabels(w);
+                }
+                if (std::getenv("BBTIME_DUMPOVERLAY")) {  // debug: the level's overlay text scripts, printable runs
+                    std::string cur;
+                    for (uint8_t c : w.overlayText) {
+                        if (c >= 32 && c < 127) cur += char(c);
+                        else if (c >= 0xa0) cur += char(0xc0 | c >> 6), cur += char(0x80 | (c & 0x3f));  // Latin-1
+                        else if (c == 0) { if (cur.size() > 3) std::println(stderr, "ov: {}", cur); cur.clear(); }
+                        else cur += std::format("<{:02x}>", c);
+                    }
+                }
                 litConfig(w);
                 bb::applySoundMods(w.sfx, GameId::LostInTime, level);
                 w.loadUpdate();  // as 0x430f80: player + camera initialised before the first rendered frame
@@ -699,7 +790,13 @@ struct App {
                 }
             }
         }
+        const uint64_t loadT2 = SDL_GetTicksNS();
         r.uploadScene(scene);
+        if (static const bool prof = std::getenv("BBTIME_PROFILE") != nullptr; prof)  // where a level load goes, ms
+            std::println(stderr, "load {}: scene {:.0f}  world {:.0f}  rest {:.0f}  upload {:.0f}  total {:.0f}", level,
+                         double(loadT1 - loadT0) / 1e6, double(loadWorld) / 1e6, double(loadT2 - loadT1 - loadWorld) / 1e6,
+                         double(SDL_GetTicksNS() - loadT2) / 1e6, double(SDL_GetTicksNS() - loadT0) / 1e6);
+        loadWorld = 0;
         sceneTris = 0;
         glm::vec3 lo(1e30f), hi(-1e30f);
         for (const bb::Mesh& m : scene.meshes) {
@@ -962,7 +1059,15 @@ struct App {
             if (menuOpen) { exButton(e.gbutton.button); break; }
             // GA36: in a level no pad button leaves it (SELECT / B are the game's, and SELECT held opens the extras
             // menu); the way back to the collection menu is that menu's entry.
-            if (kExtrasApart && screen == Screen::Level) break;
+            if (kExtrasApart && screen == Screen::Level) {
+                // In a level START is the PC's Esc (pause menu / resume) and SELECT tapped its F1 (help); on the title
+                // START stays the game's Start (PRESS START, the ✕ of its pages).
+                if (play && litLevel != 0 && e.gbutton.button == SDL_GAMEPAD_BUTTON_START &&
+                    !SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK))
+                    escKey = true;
+                if (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) selectDown = SDL_GetTicks();
+                break;
+            }
             if (screen == Screen::Level && (play || tbPlay)) { // every other button is a game button (play.cpp)
                 if (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) menu(Action::Back);
                 break;
@@ -978,6 +1083,12 @@ struct App {
             case SDL_GAMEPAD_BUTTON_WEST: if (screen == Screen::Main) menu(Action::Levels); break;  // level list
             default: break;
             }
+            break;
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:  // handheld: SELECT tapped (< 0.6 s, START not held) in a level = F1 help
+            if (const uint64_t down = std::exchange(selectDown, 0);
+                kExtrasApart && e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK && down && screen == Screen::Level && play &&
+                litLevel != 0 && !menuOpen && SDL_GetTicks() - down < 600 && !SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START))
+                helpKey = true;
             break;
         case SDL_EVENT_KEY_DOWN: {
             const SDL_Keycode k = e.key.key;
@@ -1059,6 +1170,7 @@ struct App {
                             in.camStep = int16_t(std::lround(((x > 0.0f) != args.cfg.cameraInvert ? -1.0f : 1.0f) * float(args.cfg.cameraSpeed) * std::pow(t, 1.5f)));
                     }
                 }
+                if (kExtrasApart && litLevel != 0) in.buttons &= uint16_t(~bb::game::PadStart);  // START = Esc here
                 in.help = in.help || std::exchange(helpKey, false);
                 in.esc = in.esc || std::exchange(escKey, false);
                 tape.step(in);  // bugs.exe /r: /p: (0x4491c0 head): report bytes 2 / 3
@@ -1499,11 +1611,18 @@ struct App {
 
     // GA36 extras menu: Original Fidelity plus the upstream / BBLIT-Remaster improvements, one by one. Kept in
     // settings.ini. SELECT held 2 s opens it; D-pad moves / changes, A changes, B / SELECT / START close.
-    static constexpr int kExItems = 12;
+    std::vector<uint8_t> litOverlayRaw;  // handheld: the level's overlay texts as loaded (pad names rewritten from it)
+    void applyPadLabels(bb::game::LitWorld& w) {
+        const char* const* lab = padLabels(args.cfg.padLabels, args.cfg.litLanguage);
+        for (size_t n = 0; n < 16; ++n) w.padLabels[n] = lab[n];
+        w.overlayText = litOverlayRaw;
+        padTexts(w.overlayText, lab);
+    }
+    static constexpr int kExItems = 13;
     std::string exValue(int i) const {
         const auto yn = [](bool b) { return std::string(b ? "SI" : "NO"); };
         switch (i) {
-        case 0: return s.fidelity == Fidelity::Enhanced ? "MEJORADA" : "ORIGINAL";
+        case 0: return yn(s.fidelity == Fidelity::Enhanced);
         case 1: return yn(smooth);
         case 2: return !args.cfg.stickCamera ? "NO" : args.cfg.cameraInvert ? "INVERTIDA" : "SI";
         case 3: return args.cfg.jumpBuffer ? std::format("{} TICKS", args.cfg.jumpBuffer) : "NO";
@@ -1513,6 +1632,7 @@ struct App {
         case 7: return yn(args.cfg.pushR > 0);
         case 8: return yn(overlay);
         case 9: return std::format("{} FPS", args.cfg.fpsCap);
+        case 12: return args.cfg.padLabels == 1 ? "PLAYSTATION" : args.cfg.padLabels == 2 ? "XBOX" : "CONSOLA";
         default: return "";
         }
     }
@@ -1538,6 +1658,10 @@ struct App {
             args.cfg.fpsCap = caps[(k + 5 + dir) % 5];
             break;
         }
+        case 12:
+            args.cfg.padLabels = (args.cfg.padLabels + 3 + dir) % 3;
+            if (play && !litOverlayRaw.empty()) applyPadLabels(play->world);
+            break;
         case 10: menuOpen = false; if (screen == Screen::Level) leaveLevel(); else screen = Screen::Main; return;
         case 11: running = false; return;
         }
@@ -1545,13 +1669,21 @@ struct App {
         st.fidelity = s.fidelity == Fidelity::Enhanced ? "enhanced" : "original";
         st.smooth = smooth, st.stickCamera = args.cfg.stickCamera, st.cameraInvert = args.cfg.cameraInvert;
         st.jumpBuffer = args.cfg.jumpBuffer, st.farDraw = args.cfg.farDraw, st.titleLogo = args.cfg.titleLogo;
-        st.pushR = args.cfg.pushR, st.fpsCap = args.cfg.fpsCap, st.titlePanel = args.cfg.titlePanel;
+        st.pushR = args.cfg.pushR, st.fpsCap = args.cfg.fpsCap, st.titlePanel = args.cfg.titlePanel, st.padLabels = args.cfg.padLabels;
         if (const std::string err = bbtime::saveSettings(st); !err.empty()) std::println(stderr, "bbtime: {}", err);
     }
+    // Shown order: the improvements (BBLIT-Remaster / bbtime / this port; every one NO = the 1999 PC game), then the
+    // port's own tools. Values are item ids (exValue / exChange).
+    static constexpr int kExOrder[kExItems] = {0, 1, 4, 5, 6, 2, 3, 7, 12, 8, 9, 10, 11};
+    // Section titles before shown positions 0 (picture improvements), 5 (gameplay improvements), 8 (controls), 9 (port).
+    static constexpr std::pair<int, const char*> kExHeads[4] = {
+        {0, "IMAGEN - MEJORAS BBLIT / BBTIME (NO = ORIGINAL)"}, {5, "JUEGO - MEJORAS BBLIT (NO = ORIGINAL)"},
+        {8, "CONTROLES"}, {9, "PORT"}};
     void exButton(uint8_t b) {
+        const int pos = int(std::ranges::find(kExOrder, exSel) - std::begin(kExOrder));
         switch (b) {
-        case SDL_GAMEPAD_BUTTON_DPAD_UP: exSel = (exSel + kExItems - 1) % kExItems; break;
-        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: exSel = (exSel + 1) % kExItems; break;
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: exSel = kExOrder[(pos + kExItems - 1) % kExItems]; break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: exSel = kExOrder[(pos + 1) % kExItems]; break;
         case SDL_GAMEPAD_BUTTON_DPAD_LEFT: exChange(-1); break;
         case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: case SDL_GAMEPAD_BUTTON_SOUTH: exChange(1); break;
         case SDL_GAMEPAD_BUTTON_EAST: case SDL_GAMEPAD_BUTTON_BACK: case SDL_GAMEPAD_BUTTON_START: menuOpen = false; break;
@@ -1559,37 +1691,44 @@ struct App {
         }
     }
     void drawExtrasMenu() {
-        static const char* const names[kExItems] = {"IMAGEN", "60 FPS SUAVE", "CAMARA STICK DERECHO", "AYUDA DE SALTO",
+        static const char* const names[kExItems] = {"COLOR, FILTRO Y FOV", "60 FPS SUAVE", "CAMARA STICK DERECHO", "AYUDA DE SALTO",
                                                     "DISTANCIA AMPLIADA", "LOGO DEL TITULO DELANTE", "RECUADRO DE PARTIDAS ENTERO",
                                                     "BUGS FUERA DE LA PIEDRA", "CONTADOR FPS", "LIMITE DE FPS (SUAVE)",
-                                                    "VOLVER AL MENU DE BBTIME", "SALIR DEL JUEGO"};
+                                                    "VOLVER AL MENU DE BBTIME", "SALIR DEL JUEGO", "NOMBRES DE BOTONES"};
         static const char* const help[kExItems] = {
-            "ORIGINAL = PC 1999. MEJORADA = COLOR, FILTRO Y FOV DE BBTIME",
-            "INTERPOLA ENTRE LOS 30 TICKS: UN CUADRO POR REFRESCO",
-            "GIRA LA CAMARA CON EL STICK DERECHO (COMO L2/R2)",
-            "GUARDA EL SALTO PULSADO JUSTO ANTES DE CAER",
-            "MAS SALAS Y OBJETOS LEJANOS, CIELO DE FONDO (MAS LENTO)",
-            "EL LOGO NO QUEDA CORTADO POR LA ZANAHORIA",
-            "LA PARED DEL TITULO NO TAPA EL BORDE IZQUIERDO DEL RECUADRO",
-            "BUGS NO SE HUNDE EN LAS PIEDRAS QUE EMPUJA",
+            "BBTIME: COLOR, FILTRO Y FOV NUEVOS (ORIGINAL = PC 1999)",
+            "BBTIME: INTERPOLA ENTRE LOS 30 TICKS, UN CUADRO POR REFRESCO",
+            "BBLIT: GIRA LA CAMARA CON EL STICK DERECHO (COMO L2/R2)",
+            "BBLIT: GUARDA EL SALTO PULSADO JUSTO ANTES DE CAER",
+            "BBLIT: MAS SALAS Y OBJETOS LEJANOS, CIELO DE FONDO",
+            "BBLIT: EL LOGO NO QUEDA CORTADO POR LA ZANAHORIA",
+            "PORT: LA PARED DEL TITULO NO TAPA EL BORDE DEL RECUADRO",
+            "BBLIT: BUGS NO SE HUNDE EN LAS PIEDRAS QUE EMPUJA",
             "FPS Y DATOS DEL RENDER ARRIBA A LA IZQUIERDA",
             "TOPE DE CUADROS CON 60 FPS SUAVE: PAREJO MEJOR QUE IRREGULAR",
             "MENU DE JUEGOS DE BBTIME (LOST IN TIME / TIME BUSTERS)",
-            "VUELVE A EMULATIONSTATION"};
+            "VUELVE A EMULATIONSTATION",
+            "TEXTOS DEL JUEGO: CONSOLA (B A Y X), PLAYSTATION O XBOX"};
         const int sc = std::max(1, r.height() / 240);
-        const float W = float(r.width()), H = float(r.height()), lh = float(11 * sc), x0 = W * 0.08f, y0 = H * 0.16f;
+        const float W = float(r.width()), H = float(r.height()), lh = float(11 * sc), x0 = W * 0.08f, y0 = H * 0.10f;
         static constexpr uint8_t kShade[4] = {0, 0, 24, 210}, kBar[4] = {200, 110, 0, 255}, kText[4] = {255, 255, 255, 255},
                                  kDim[4] = {170, 170, 190, 255}, kVal[4] = {255, 220, 60, 255};
-        r.drawRect(W * 0.04f, H * 0.06f, W * 0.92f, H * 0.88f, kShade);
-        r.drawText(x0, H * 0.09f, sc, "OPCIONES   B / SELECT CIERRA", kVal);
-        for (int i = 0; i < kExItems; ++i) {
-            const float y = y0 + lh * float(i) * 1.3f;
+        static constexpr uint8_t kHead[4] = {120, 200, 255, 255};
+        r.drawRect(W * 0.04f, H * 0.03f, W * 0.92f, H * 0.94f, kShade);
+        r.drawText(x0, H * 0.05f, sc, "OPCIONES   A / SELECT CIERRA", kVal);
+        const float step = lh + float(sc), headStep = lh * 0.8f;
+        float y = y0;
+        for (int pos = 0; pos < kExItems; ++pos) {
+            const int i = kExOrder[pos];
+            for (const auto& [at, title] : kExHeads)
+                if (at == pos) r.drawText(x0, y + float(3 * sc), std::max(1, sc - 1), title, kHead), y += headStep;
             if (i == exSel) r.drawRect(x0 - float(4 * sc), y - float(2 * sc), W * 0.84f + float(8 * sc), lh + float(2 * sc), kBar);
             r.drawText(x0, y, sc, names[i], i == exSel ? kText : kDim);
             const std::string v = exValue(i);
             r.drawText(W * 0.92f - float(v.size() * 8 * sc), y, sc, v, i == exSel ? kText : kVal);
+            y += step;
         }
-        r.drawText(x0, H * 0.86f, std::max(1, sc - 1), help[exSel], kDim);
+        r.drawText(x0, H * 0.93f, std::max(1, sc - 1), help[exSel], kDim);
     }
 
     // Draw distance. LiT 0x40cc80: an object drawn with far value `far` fogs out at D = min(0xFFFF, 4·far +
@@ -2501,6 +2640,18 @@ int run(const std::optional<Args>& args) {
             const uint64_t drawNs = SDL_GetTicksNS() - drawT0;
             prof.draw += drawNs;
             ++frame;
+            // Debug: BBTIME_SHOTS="dir:first:last" saves every drawn frame in [first, last] (transition checks).
+            static const auto shots = [] {
+                struct S { std::string dir; int first = -1, last = -1; } r;
+                if (const char* e = std::getenv("BBTIME_SHOTS")) {
+                    const std::string v = e;
+                    const size_t a = v.find(':'), b = v.find(':', a + 1);
+                    if (a != v.npos && b != v.npos) r = {v.substr(0, a), std::atoi(v.c_str() + a + 1), std::atoi(v.c_str() + b + 1)};
+                }
+                return r;
+            }();
+            if (shots.first >= 0 && int(frame) >= shots.first && int(frame) <= shots.last)
+                app.r.screenshot(std::format("{}/f{:05}_t{}.png", shots.dir, frame, app.play ? int(app.play->world.ticks) : -1));
             if (!args->screenshot.empty() && frame >= args->frames) {
                 const bool ok = app.r.screenshot(args->screenshot);
                 std::println("bbtime: screenshot {} {} (frame {:.2f} ms, app tick {}, LiT world ticks {})", args->screenshot.string(),

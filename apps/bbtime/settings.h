@@ -68,6 +68,8 @@ struct Settings {
     // left wall (x -1009) covers its left ~30 px in the exe too; drawn at 72 % of its depth (same screen place) it stays
     // whole in front of the wall.
     bool titlePanel = true;
+    // pad_labels (handheld builds): button names in the game's texts, 0 the console's (B A Y X), 1 PlayStation, 2 Xbox.
+    int padLabels = 0;
     // music_volume = LiT config.pc +0x34 (pause menu steps: 0, 50..100 by 5; below 50 the exe starts no music), played
     // at litMusicGain; sfx_volume = +0x30 (0..100 by 10, linear).
     int musicVolume = 100, sfxVolume = 100; // 0..100

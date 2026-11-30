@@ -40,9 +40,14 @@ if [ ! -f "$ini" ]; then
     echo "settings.ini creado (lit_language=${lang:-0})"
 fi
 # Installs from rc1-rc3: add the extras keys they lack (menu: hold SELECT 2 s).
-for kv in "smooth = true" "far_draw = false" "stick_camera = false" "camera_invert = false" "jump_buffer = 0" "title_logo = 100" "push_r = 0" "fps_cap = 60" "title_panel = true"; do
+for kv in "smooth = false" "far_draw = false" "stick_camera = false" "camera_invert = false" "jump_buffer = 0" "title_logo = 100" "push_r = 0" "fps_cap = 60" "title_panel = false"; do
     grep -q "^${kv%% *} " "$ini" || echo "$kv" >> "$ini"
 done
+# rc11: every BBLIT / bbtime improvement starts off (as faithful as possible); once, for settings from earlier RCs.
+if ! grep -q "^extras_v = 2" "$ini"; then
+    sed -i -e "s/^fidelity = .*/fidelity = original/" -e "s/^smooth = .*/smooth = false/" -e "s/^far_draw = .*/far_draw = false/"         -e "s/^stick_camera = .*/stick_camera = false/" -e "s/^jump_buffer = .*/jump_buffer = 0/" -e "s/^title_logo = .*/title_logo = 100/"         -e "s/^push_r = .*/push_r = 0/" -e "s/^title_panel = .*/title_panel = false/" "$ini"
+    echo "extras_v = 2" >> "$ini"
+fi
 
 # EmulationStation (ClonDiClon) entry: description + the game's own title picture, added once to gamelist.xml.
 es=/home/player/.local/clondiclon/ports

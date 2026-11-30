@@ -460,6 +460,9 @@ public:
     std::array<uint8_t, 8> keyCodes{33, 31, 30, 32, 18, 17, 19, 16};
     std::array<uint8_t, 8> joyButtons{3, 1, 0, 2, 4, 6, 5, 7};
     bool joystick = false;
+    // Handheld builds: the console's printed name of joystick button n (joyMap numbering, "B", "L1", ...). When set,
+    // >D, >J and >DJ all print the name of the action's pad button instead of the keyboard key / "BUTTON%i".
+    std::array<std::string, 16> padLabels;
     static std::string dikName(uint8_t code);  // 0x402250: DIK name table 0x45e030 ("" when not listed)
     // Demo stream of the level (chunk 0x47 tag 0x48, section 3 {u32 offset, u32 size}): 4 u16 pad words per tick.
     // No PC LiT BZE carries one (the PS1's DEMO* levels are not on the PC disc).

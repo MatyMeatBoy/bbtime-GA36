@@ -128,6 +128,18 @@ coste del driver por llamada, no la Mali. Quedan picos sueltos de ~40 ms (`worst
   PC como con la real, así que el original debería verse igual. rc10: opción "RECUADRO DE PARTIDAS ENTERO" (sí por
   defecto, `title_panel`): el panel se dibuja al 72 % de su profundidad, mismo sitio en pantalla, delante de la pared.
 
+## rc11: botones de la consola en los textos, menú de mejoras
+
+- Los textos del juego nombran los botones de la consola (etiquetas tipo Nintendo de la R36S / GA36: abajo B,
+  derecha A, arriba X, izquierda Y): `>D` / `>J` / `>DJ` dan el botón de cada acción (`LitWorld::padLabels`) y los
+  guiones de texto se reescriben al cargar con la tabla de offsets rehecha (`padTexts`): en la ayuda "F1" → SELECT,
+  "Esc" → START, "Intro" → B, "F4" → SELECT 2s, líneas de F2 / F3 vacías; el PULSA INTRO del título → PULSA START.
+- En un nivel START es el Esc del PC (menú de pausa / volver) y SELECT pulsado menos de 0,6 s es F1 (ayuda); en el
+  título START sigue siendo el Start del juego.
+- Menú SELECT 2 s en dos secciones: MEJORAS BBLIT / BBTIME (imagen mejorada, 60 fps, cámara stick, ayuda de salto,
+  distancia, logo, piedra, recuadro de partidas) y PORT (contador, límite de fps, volver, salir). Todas las mejoras
+  vienen en NO (= juego original); `extras_v = 2` las apaga una vez en configuraciones de RC anteriores.
+
 ## Pendiente
 
 - Lima sí ofrece `npot` y `uint32 indices` en goodluckOS 0.1: el reescalado NPOT queda solo como respaldo.

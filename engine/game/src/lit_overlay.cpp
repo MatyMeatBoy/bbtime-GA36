@@ -212,6 +212,7 @@ uint32_t LitWorld::overlayRun(LitActor& a, size_t pc) {
                 if (n < 8 && k == 'D') name = keyNames[n];
                 if (n < 8 && dj && joystick && joyButtons[n] && joyButtons[n] <= 10)
                     name += std::format(" /  Button {}", joyButtons[n] % 10);
+                if (n < 8 && !padLabels[0].empty()) name = padLabels[joyButtons[n] & 15u];  // handheld: the pad's button
                 if (k == 'D') last = pal;
                 for (size_t i = 0; i < name.size() && i < 20; ++i)
                     if (kGlyph[uint8_t(name[i])]) emit(uint8_t(name[i]), kAdvance[uint8_t(name[i])], last);
