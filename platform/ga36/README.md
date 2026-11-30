@@ -98,6 +98,22 @@ coste del driver por llamada, no la Mali. Quedan picos sueltos de ~40 ms (`worst
 - Medido (suave): LS01 236 → 84 llamadas, escena 9,5 → 3,7 ms, **59,7 fps** (peor cuadro 16,9 ms); L01A 22 llamadas,
   59,7 fps; título 59,7 fps.
 
+## rc8: capa translúcida en pocos lotes, 60 fps en los 67 niveles
+
+- Sondeo de todos los niveles en la consola (`usb/sondeo-a.sh`, `usb/sondeo-b.sh`, 9 s cada uno, suave): todo a 59,7 fps
+  menos el mundo 5 (L05A1 / L05A4 29,9, L05A2 40, L05A3a 44, L05b1 48). Allí 348 de 375 cortes por cuadro estaban en
+  la capa translúcida ordenada por triángulo (orden del PC): niebla de zona distinta (148), culling (159) y buffer
+  escena / actores (41) entre triángulos vecinos.
+- Niebla por vértice: atributo `aFogEnd` (fin de niebla de la malla) y el factor `(fin − dist) / (fin − inicio)` en el
+  vertex shader, afín en la profundidad, así que interpolarlo da lo mismo que calcularlo por píxel.
+- Caras traseras de las mallas translúcidas de una cara descartadas en la CPU al ordenar (plano por triángulo contra el
+  ojo); esos lotes van sin culling de GL (`BBTIME_GPUCULL=1` vuelve al de GL).
+- La capa ordenada se copia cada cuadro a un solo buffer de vértices (escena y actores juntos, `glDrawArrays`;
+  `BBTIME_NOSORTSTREAM=1` lo desactiva).
+- Medido (`usb/perfil-nuevo.sh`): L05A1 375 → 22 llamadas, escena 19,2 → 4,8 ms; L05A1, L05A4, L05A2, L05A3a, L05b1,
+  L05c, CC5A, L03A2, LS01, L01A **59,7 fps** (peor cuadro 16,9–22 ms). QEMU: misma imagen salvo lo animado.
+- El mismo motor va en la R36S beta2.
+
 ## Pendiente
 
 - Lima sí ofrece `npot` y `uint32 indices` en goodluckOS 0.1: el reescalado NPOT queda solo como respaldo.

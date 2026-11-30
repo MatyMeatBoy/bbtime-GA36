@@ -158,7 +158,7 @@ public:
 
 private:
     // unitUv: every UV in [0, 1] (no tiling); late: Mesh::late; tris: triCentroids (pc_order.h) of a translucent mesh.
-    struct GpuMesh { uint32_t texture; Blend blend; bool twoSided; int32_t baseVertex; uint32_t firstIndex, indexCount; glm::vec3 center; uint32_t vao; int32_t textureAnim; int16_t zone; bool late = false, background = false; float farClip = 0.0f, fogEnd = 0.0f; std::vector<glm::vec3> tris; bool unitUv = false; uint32_t vertexCount = 0; };
+    struct GpuMesh { uint32_t texture; Blend blend; bool twoSided; int32_t baseVertex; uint32_t firstIndex, indexCount; glm::vec3 center; uint32_t vao; int32_t textureAnim; int16_t zone; bool late = false, background = false; float farClip = 0.0f, fogEnd = 0.0f; std::vector<glm::vec3> tris; bool unitUv = false; uint32_t vertexCount = 0; std::vector<glm::vec4> planes; };
     struct GpuTexAnim { std::vector<uint32_t> frames; uint32_t start, hold; };
     struct V2 { float x, y, u, v; uint8_t rgba[4]; };
 

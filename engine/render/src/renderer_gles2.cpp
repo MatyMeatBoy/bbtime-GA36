@@ -34,19 +34,24 @@ constexpr const char* kVs3D = R"(
 attribute vec3 aPos;
 attribute vec2 aUv;
 attribute vec4 aCol;
+attribute float aFogEnd;  // the mesh's own fog end (LiT Original: zone fog 0.75 e .. e), 0 = the global range
 uniform mat4 uViewProj;
 uniform mat4 uView;
 uniform vec2 uLinearZ;  // near, far: LiT Original Fidelity depth = eye depth linear in screen space (bugs.exe glOrtho)
+uniform vec2 uFog;      // global fog start, end
+uniform float uMeshFog; // 1: aFogEnd > 0 picks the mesh's range
 varying vec2 vUv;
 varying vec4 vCol;
-varying float vDist;
+varying float vFog;     // (end - dist) / (end - start): affine in the eye depth, so interpolating it = per-pixel fog
 void main() {
     vec4 p = vec4(aPos, 1.0);
     gl_Position = uViewProj * p;
     vUv = aUv;
     vCol = aCol;
-    vDist = -(uView * p).z;
-    if (uLinearZ.y > uLinearZ.x) gl_Position.z = (2.0 * (vDist - uLinearZ.x) / (uLinearZ.y - uLinearZ.x) - 1.0) * gl_Position.w;
+    float dist = -(uView * p).z;
+    vec2 f = uMeshFog > 0.5 && aFogEnd > 0.0 ? vec2(0.75 * aFogEnd, aFogEnd) : uFog;
+    vFog = f.y > f.x ? (f.y - dist) / (f.y - f.x) : 1.0;
+    if (uLinearZ.y > uLinearZ.x) gl_Position.z = (2.0 * (dist - uLinearZ.x) / (uLinearZ.y - uLinearZ.x) - 1.0) * gl_Position.w;
 })";
 
 // Feature macros (one program each): ADDITIVE 0..3 (see renderer.cpp uAdditive), SCALE (vertex colour scale != 1),
@@ -61,13 +66,12 @@ precision mediump float;
 #endif
 uniform sampler2D uTex;
 uniform float uAlphaRef;
-uniform vec2 uFog;
 uniform vec3 uFogColor;
 uniform float uColorScale;
 uniform vec2 uHalfTexel;
 varying vec2 vUv;
 varying vec4 vCol;
-varying float vDist;
+varying float vFog;
 void main() {
     vec2 uv = vUv;
 #if UVCLAMP
@@ -91,7 +95,7 @@ void main() {
     if (c.a < uAlphaRef) discard;
 #endif
 #if FOG
-    float f = clamp((uFog.y - vDist) / (uFog.y - uFog.x), 0.0, 1.0);
+    float f = clamp(vFog, 0.0, 1.0);
 #if ADDITIVE == 3
     c.a *= f;
 #elif ADDITIVE != 0
@@ -148,6 +152,7 @@ GLuint link(const std::string& vs, const std::string& fs) {
     glBindAttribLocation(p, 0, "aPos");
     glBindAttribLocation(p, 1, "aUv");
     glBindAttribLocation(p, 2, "aCol");
+    glBindAttribLocation(p, 3, "aFogEnd");
     glLinkProgram(p);
     glDeleteShader(v);
     glDeleteShader(f);
@@ -172,7 +177,7 @@ uint32_t nextPow2(uint32_t v) {
 struct Prog3D {
     GLuint prog = 0;
     GLint viewProj = -1, view = -1, linearZ = -1, alphaRef = -1, fog = -1, fogColor = -1, colorScale = -1,
-          halfTexel = -1, tex = -1;
+          halfTexel = -1, tex = -1, meshFog = -1;
 };
 struct ProgCache { int mvp = 0; float fogX = NAN, fogY = NAN, alphaRef = NAN, htX = NAN, htY = NAN; };
 struct State {
@@ -189,7 +194,7 @@ struct State {
     std::vector<PcTri> tris;
     bool profOn = [] { const char* e = std::getenv("BBTIME_PROFILE"); return e && *e == '1'; }();
     uint64_t profScene = 0, profActors = 0, items = 0, profFrames = 0, profFlush = 0, profSort = 0, profZones = 0;
-    uint64_t brk[7] = {};  // batch breaks: texture, program, fog, alpha ref, cull/back/buffer, blend, vertex span
+    uint64_t brk[10] = {};  // batch breaks: texture, program, fog, alpha ref, cull, blend, vertex span, back, buffer; [9] in the sorted pass
     uint64_t spanSum = 0;  // vertices in [min,max] of the draws (Lima shades that whole range)
     GLint u2dTex = -1;
     struct Cpu { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; };
@@ -201,8 +206,29 @@ struct State {
     struct AtlasRect { GLuint page; uint16_t x, y, w, h; };
     std::unordered_map<GLuint, AtlasRect> atlas;
     std::vector<GLuint> pages;
+    // Per-vertex fog end (attribute 3), one float per vertex of the scene / actor buffers: the fog range no longer
+    // splits batches (the depth-sorted translucent layer mixes meshes of different zone fog every few triangles).
+    GLuint sceneFog = 0, actorFog = 0;
+    std::vector<float> fogTmp;
+    // The depth-sorted translucent layer is copied each frame into one vertex stream (buffer 3, glDrawArrays): scene
+    // and actor triangles alternate there, and with separate buffers every switch was a new draw.
+    std::vector<Vertex> sceneVerts, sortVerts;  // scene vertices (CPU copy), this frame's sorted triangles
+    std::vector<float> sortFog;
+    GLuint sortVbo = 0, sortFogVbo = 0;
+    size_t sortCap = 0;
+    bool sortStream = std::getenv("BBTIME_NOSORTSTREAM") == nullptr;
+    // Back faces of one-sided translucent triangles are dropped on the CPU (the sort already visits every triangle),
+    // so those draws run without GL culling and merge with two-sided ones. BBTIME_GPUCULL=1: GL culling as before.
+    bool cpuCull = std::getenv("BBTIME_GPUCULL") == nullptr;
 };
 State g;
+
+void uploadFog(GLuint& buf, const std::vector<float>& f, GLenum usage) {
+    if (!buf) glGenBuffers(1, &buf);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(std::max<size_t>(f.size(), 1) * sizeof(float)), f.empty() ? nullptr : f.data(), usage);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
 
 void setMode(GLuint tex, uint32_t mode) {
     auto it = g.texMode.find(tex);
@@ -257,6 +283,7 @@ const Prog3D& program(uint32_t key) {
     p.linearZ = glGetUniformLocation(p.prog, "uLinearZ");
     p.alphaRef = glGetUniformLocation(p.prog, "uAlphaRef");
     p.fog = glGetUniformLocation(p.prog, "uFog");
+    p.meshFog = glGetUniformLocation(p.prog, "uMeshFog");
     p.fogColor = glGetUniformLocation(p.prog, "uFogColor");
     p.colorScale = glGetUniformLocation(p.prog, "uColorScale");
     p.halfTexel = glGetUniformLocation(p.prog, "uHalfTexel");
@@ -478,9 +505,11 @@ void Renderer::freeScene() {
     meshes_.clear();
     actorMeshes_.clear();
     texAnims_.clear();
-    const GLuint bufs[] = {sceneVbo_, sceneIbo_, actorVbo_, actorIbo_, g.sceneIbo32, g.actorIbo32};
-    glDeleteBuffers(6, bufs);
-    sceneVbo_ = sceneIbo_ = actorVbo_ = actorIbo_ = g.sceneIbo32 = g.actorIbo32 = 0;
+    g.sceneVerts.clear();
+    g.sceneVerts.shrink_to_fit();
+    const GLuint bufs[] = {sceneVbo_, sceneIbo_, actorVbo_, actorIbo_, g.sceneIbo32, g.actorIbo32, g.sceneFog, g.actorFog};
+    glDeleteBuffers(8, bufs);
+    sceneVbo_ = sceneIbo_ = actorVbo_ = actorIbo_ = g.sceneIbo32 = g.actorIbo32 = g.sceneFog = g.actorFog = 0;
 }
 
 void Renderer::uploadScene(const Scene& scene) {
@@ -553,6 +582,10 @@ void Renderer::uploadScene(const Scene& scene) {
     appendMeshes(scene.meshes, 1, verts, idx, meshes_);
     zones_ = scene.zones;
     upload(1, sceneVbo_, sceneIbo_, verts, idx, GL_STATIC_DRAW);
+    g.sceneVerts = verts;
+    g.fogTmp.assign(verts.size(), 0.0f);
+    for (const GpuMesh& m : meshes_) std::fill_n(g.fogTmp.begin() + m.baseVertex, m.vertexCount, m.fogEnd);
+    uploadFog(g.sceneFog, g.fogTmp, GL_STATIC_DRAW);
 }
 
 // Indices are absolute (mesh index + its first vertex) and 32-bit (OES_element_index_uint: Lima and Panfrost both
@@ -608,7 +641,16 @@ void Renderer::appendMeshes(std::span<const Mesh> in, uint32_t vao, std::vector<
         const uint32_t base = uint32_t(verts.size());
         out.push_back({r ? r->page : texOk ? sceneTextures_[size_t(m.texture)] : white_, m.blend, m.twoSided, int32_t(base),
                        uint32_t(idx.size()), uint32_t(m.indices.size()), glm::vec3(0.0f), vao,
-                       animOk ? m.textureAnim : -1, m.zone, m.late, m.background, m.farClip, m.fogEnd, triCentroids(m), unitUv, uint32_t(m.vertices.size())});
+                       animOk ? m.textureAnim : -1, m.zone, m.late, m.background, m.farClip, m.fogEnd, triCentroids(m), unitUv, uint32_t(m.vertices.size()), {}});
+        if (!m.twoSided && !out.back().tris.empty()) {  // plane (n, n.a) per triangle, n = (b - a) x (c - a)
+            std::vector<glm::vec4>& pl = out.back().planes;
+            pl.reserve(m.indices.size() / 3);
+            auto P = [&](uint32_t i) { return glm::vec3(m.vertices[i].pos[0], m.vertices[i].pos[1], m.vertices[i].pos[2]); };
+            for (size_t k = 0; k + 2 < m.indices.size(); k += 3) {
+                const glm::vec3 a = P(m.indices[k]), n = glm::cross(P(m.indices[k + 1]) - a, P(m.indices[k + 2]) - a);
+                pl.emplace_back(n, glm::dot(n, a));
+            }
+        }
         verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
         if (r) {  // texel (x+1, y+1) of the page is the texture's (0, 0): same texel centres, full-precision varyings
             constexpr float inv = 1.0f / 1024.0f;
@@ -645,6 +687,9 @@ void Renderer::setActorMeshes(std::span<const Mesh> meshes) {
     actorIdx_.clear();
     appendMeshes(meshes, 2, actorVerts_, actorIdx_, actorMeshes_);
     upload(2, actorVbo_, actorIbo_, actorVerts_, actorIdx_, GL_STREAM_DRAW);
+    g.fogTmp.assign(actorVerts_.size(), 0.0f);
+    for (const GpuMesh& m : actorMeshes_) std::fill_n(g.fogTmp.begin() + m.baseVertex, m.vertexCount, m.fogEnd);
+    uploadFog(g.actorFog, g.fogTmp, GL_STREAM_DRAW);
     g.profActors += SDL_GetTicksNS() - t0;
 }
 
@@ -678,16 +723,15 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     const glm::mat4 view = cam.view();
+    const glm::vec3 eye = glm::vec3(glm::inverse(view)[3]);
+    glEnableVertexAttribArray(3);
     const glm::mat4 vp3 = projection(s.vfovRad(), float(vp.w) / float(vp.h), s.zNear, s.zFar) * view;
     const uint64_t profZ = SDL_GetTicksNS();
     const bool zoned = walkZones(zones_, vp3, zoneView_, zoneTable_, zoneDrawn_);
     g.profZones += SDL_GetTicksNS() - profZ;
     auto shown = [&](const GpuMesh& m) { return !zoned || m.zone < 0 || zoneDrawn_[size_t(m.zone)]; };
     const bool pcLit = original && linearOriginal_;
-    auto fog = [&](const GpuMesh& m) {
-        if (!s.fog || m.background) return glm::vec2(0.0f);
-        return original && m.fogEnd > 0.0f ? glm::vec2(0.75f * m.fogEnd, m.fogEnd) : glm::vec2(s.fogStart, s.fogEnd);
-    };
+    const bool meshFog = original;
     const glm::mat4 vpBack = projection(s.vfovRad(), float(vp.w) / float(vp.h), s.zNear, std::max(s.zFar, 64000.0f)) * view;
     const float colorScale = s.colorScale(colorScale_), texGamma = s.texGamma(texGamma_);
     const uint32_t samp = original ? (linearOriginal_ ? sampLinear_ : sampNearest_) : sampTrilinear_;
@@ -712,6 +756,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     g.progCache.clear();
     GLuint boundVbo = 0, boundIbo = 0, boundProg = 0;
     uint32_t items = 0;
+    bool inSort = false;
 
     // The frame is recorded first (batches + pass markers), the merged index lists go up in ONE glBufferData, then
     // the commands are replayed (Lima: one stream upload per frame instead of one per merged batch).
@@ -719,6 +764,8 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     static std::vector<Cmd> cmds;
     cmds.clear();
     g.stream.clear();
+    g.sortVerts.clear();
+    g.sortFog.clear();
     // BBTIME_SPAN = most vertices a merged draw may span (0 = no limit).
     static const uint32_t spanCap = [] { const char* e = std::getenv("BBTIME_SPAN"); return e ? uint32_t(std::atoi(e)) : 8192u; }();
     uint32_t spanLo = 0, spanHi = 0;
@@ -755,6 +802,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             glUniformMatrix4fv(p.view, 1, GL_FALSE, glm::value_ptr(view));
             glUniform2f(p.linearZ, pcLit ? s.zNear : 0.0f, pcLit ? s.zFar : 0.0f);
             glUniform3fv(p.fogColor, 1, s.fogColor);
+            glUniform1f(p.meshFog, meshFog ? 1.0f : 0.0f);
             glUniform1f(p.colorScale, colorScale);
         }
         ProgCache& c = pc->second;
@@ -778,14 +826,17 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             glBindTexture(GL_TEXTURE_2D, b.tex);
             setMode(b.tex, samp);
         }
-        const GLuint vbo = b.buffer == 2 ? actorVbo_ : sceneVbo_;
+        const GLuint vbo = b.buffer == 3 ? g.sortVbo : b.buffer == 2 ? actorVbo_ : sceneVbo_;
         if (vbo != boundVbo) {
+            glBindBuffer(GL_ARRAY_BUFFER, b.buffer == 3 ? g.sortFogVbo : b.buffer == 2 ? g.actorFog : g.sceneFog);
+            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(float), nullptr);
             glBindBuffer(GL_ARRAY_BUFFER, boundVbo = vbo);
             pointVertex(0);
         }
         const GLuint ibo = cmd.stream ? g.streamIbo : b.buffer == 2 ? actorIbo_ : sceneIbo_;
         if (ibo != boundIbo) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, boundIbo = ibo);
-        glDrawElements(GL_TRIANGLES, GLsizei(cmd.count), GL_UNSIGNED_INT, reinterpret_cast<void*>(size_t(cmd.first) * sizeof(uint32_t)));
+        if (b.buffer == 3) glDrawArrays(GL_TRIANGLES, GLint(cmd.first), GLsizei(cmd.count));
+        else glDrawElements(GL_TRIANGLES, GLsizei(cmd.count), GL_UNSIGNED_INT, reinterpret_cast<void*>(size_t(cmd.first) * sizeof(uint32_t)));
         sent = b;
         sentValid = true;
         ++drawCalls_;
@@ -795,17 +846,21 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         return original && linearOriginal_ && (m.blend == Blend::Alpha || m.blend == Blend::Additive) &&
                (m.texture != white_ || m.textureAnim >= 0);
     };
-    auto draw = [&](const GpuMesh& m, uint32_t tri = 0, uint32_t tris = UINT32_MAX, float ref = -1.0f) {
+    // FOG program for every fogged mesh: the range comes per vertex (aFogEnd, Original) or from the global uniform, so
+    // the uniform is the same for all of them and the fog no longer splits batches.
+    const glm::vec2 f = s.fog ? glm::vec2(s.fogStart, s.fogEnd) : glm::vec2(0.0f);
+    auto draw = [&](const GpuMesh& m, uint32_t tri = 0, uint32_t tris = UINT32_MAX, float ref = -1.0f, bool noCull = false,
+                    bool sorted = false) {
         Batch b;
-        const glm::vec2 f = fog(m);
+        const bool fogged = s.fog && !m.background && ((meshFog && m.fogEnd > 0.0f) || f.y > f.x);
         const float alphaRef = m.blend == Blend::AlphaTest ? 0.5f : ref;
         const uint32_t additive = pcSemi(m) ? 3 : original && m.blend == Blend::Subtract ? 2 : m.blend == Blend::Additive || m.blend == Blend::Subtract;
         const bool uvClamp = !original && m.blend != Blend::Opaque && m.blend != Blend::AlphaTest && m.unitUv;
-        b.key = additive | (colorScale != 1.0f ? 4u : 0u) | (f.y > f.x ? 8u : 0u) | (alphaRef >= 0.0f ? 16u : 0u) | (uvClamp ? 32u : 0u);
-        b.buffer = m.vao;
+        b.key = additive | (colorScale != 1.0f ? 4u : 0u) | (fogged ? 8u : 0u) | (alphaRef >= 0.0f ? 16u : 0u) | (uvClamp ? 32u : 0u);
+        b.buffer = sorted ? 3 : m.vao;
         b.back = m.background && m.farClip > 0.0f;
-        b.cull = !m.twoSided;
-        if (f.y > f.x) b.fogX = f.x, b.fogY = f.y;
+        b.cull = !m.twoSided && !noCull;
+        if (fogged) b.fogX = f.x, b.fogY = f.y;
         if (alphaRef >= 0.0f) b.alphaRef = alphaRef;
         const bool pcSub = original && m.blend == Blend::Subtract;
         b.blend = m.blend == Blend::Alpha || pcSub || pcSemi(m) ? 0 : m.blend == Blend::Subtract ? 2 : 1;
@@ -821,14 +876,25 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             const auto sz = g.texSize[b.tex];
             b.htX = 0.5f / float(std::max(sz.first, 1u)), b.htY = 0.5f / float(std::max(sz.second, 1u));
         }
-        const uint32_t count = std::min(m.indexCount - 3 * tri, 3 * tris), first = m.firstIndex + 3 * tri;
+        const uint32_t count = std::min(m.indexCount - 3 * tri, 3 * tris);
+        uint32_t first = m.firstIndex + 3 * tri;
         ++items;
-        const uint32_t vLo = uint32_t(m.baseVertex), vHi = vLo + std::max(m.vertexCount, 1u);
+        uint32_t vLo = uint32_t(m.baseVertex), vHi = vLo + std::max(m.vertexCount, 1u);
+        if (sorted) {  // copy the triangles' vertices to the frame's sorted stream: always contiguous with the last
+            const std::vector<uint32_t>& si = m.vao == 2 ? actorIdx_ : g.sceneIdx;
+            const std::vector<Vertex>& sv = m.vao == 2 ? actorVerts_ : g.sceneVerts;
+            const uint32_t at = uint32_t(g.sortVerts.size());
+            for (uint32_t k = first; k < first + count; ++k) g.sortVerts.push_back(sv[si[k]]);
+            g.sortFog.resize(g.sortVerts.size(), m.fogEnd);
+            first = vLo = at, vHi = at + count;
+        }
         if (!(b == cur)) {
             if (g.profOn && !ranges.empty()) {
                 const int why = b.tex != cur.tex ? 0 : b.key != cur.key ? 1 : b.fogX != cur.fogX || b.fogY != cur.fogY ? 2
-                              : b.alphaRef != cur.alphaRef ? 3 : b.blend != cur.blend ? 5 : 4;
+                              : b.alphaRef != cur.alphaRef ? 3 : b.blend != cur.blend ? 5 : b.cull != cur.cull ? 4
+                              : b.back != cur.back ? 7 : 8;
                 ++g.brk[why];
+                if (inSort) ++g.brk[9];
             }
             flush();
             cur = b;
@@ -870,15 +936,23 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         for (const GpuMesh* m : translucent)
             if (pcOrder && m->texture == white_ && m->textureAnim < 0 && !m->late) draw(*m, 0, UINT32_MAX, kGreater0);
         const uint64_t ps0 = SDL_GetTicksNS();
+        inSort = true;
         tris.clear();
         const glm::vec4 zRow(view[0][2], view[1][2], view[2][2], view[3][2]);
         for (uint32_t i = 0; i < translucent.size(); ++i) {
             const GpuMesh& m = *translucent[i];
             if (apart(m)) continue;
-            for (uint32_t t = 0; t < m.tris.size(); ++t) tris.push_back({glm::dot(zRow, glm::vec4(m.tris[t], 1.0f)), i, t});
+            const bool cpu = g.cpuCull && m.planes.size() == m.tris.size();
+            for (uint32_t t = 0; t < m.tris.size(); ++t)
+                if (!cpu || glm::dot(glm::vec3(m.planes[t]), eye) > m.planes[t].w)  // front face: the one GL keeps
+                    tris.push_back({glm::dot(zRow, glm::vec4(m.tris[t], 1.0f)), i, t});
         }
-        drawPcSorted(tris, [&](uint32_t i, uint32_t t, uint32_t n) { draw(*translucent[i], t, n); });
+        drawPcSorted(tris, [&](uint32_t i, uint32_t t, uint32_t n) {
+            const GpuMesh& m = *translucent[i];
+            draw(m, t, n, -1.0f, g.cpuCull && m.planes.size() == m.tris.size(), g.sortStream);
+        });
         g.profSort += SDL_GetTicksNS() - ps0;  // includes the flushes it triggers
+        inSort = false;
         for (const GpuMesh* m : translucent)
             if (pcOrder && m->late) draw(*m, 0, UINT32_MAX, kGreater0);
         flush();
@@ -896,6 +970,18 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, boundIbo = g.streamIbo);
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(cap * sizeof(uint32_t)), g.stream.data(), GL_STREAM_DRAW);
         }
+        if (!g.sortVerts.empty()) {  // fixed power-of-two size, as the index stream
+            if (!g.sortVbo) glGenBuffers(1, &g.sortVbo), glGenBuffers(1, &g.sortFogVbo);
+            g.sortCap = std::max<size_t>(g.sortCap, 4096);
+            while (g.sortCap < g.sortVerts.size()) g.sortCap *= 2;
+            g.sortVerts.resize(g.sortCap);
+            g.sortFog.resize(g.sortCap, 0.0f);
+            glBindBuffer(GL_ARRAY_BUFFER, g.sortVbo);
+            glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(g.sortCap * sizeof(Vertex)), g.sortVerts.data(), GL_STREAM_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER, g.sortFogVbo);
+            glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(g.sortCap * sizeof(float)), g.sortFog.data(), GL_STREAM_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER, boundVbo = 0);
+        }
         if (!midClear) glDepthRangef(0.5f, 1.0f);
         for (const Cmd& cmd : cmds) exec(cmd);
         glDepthRangef(0.0f, 1.0f);
@@ -903,6 +989,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     }
     glBlendEquation(GL_FUNC_ADD);
     glDisable(GL_CULL_FACE);
+    glDisableVertexAttribArray(3);
     glDepthMask(GL_TRUE);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_SCISSOR_TEST);
@@ -915,8 +1002,9 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         std::println(stderr, "gles2 prof: scene {:.2f} ms (zones {:.2f} gl {:.2f} sort+ {:.2f})  actors upload {:.2f} ms  items {} -> batches {}  tris {}",
                      double(g.profScene) / 6e7, double(g.profZones) / 6e7, double(g.profFlush) / 6e7, double(g.profSort) / 6e7,
                      double(g.profActors) / 6e7, g.items / 60, drawCalls_, tris.size());
-        std::println(stderr, "gles2 breaks/frame: tex {} prog {} fog {} aref {} state {} blend {} span {}  span verts/frame {}",
-                     g.brk[0] / 60, g.brk[1] / 60, g.brk[2] / 60, g.brk[3] / 60, g.brk[4] / 60, g.brk[5] / 60, g.brk[6] / 60, g.spanSum / 60);
+        std::println(stderr, "gles2 breaks/frame: tex {} prog {} fog {} aref {} cull {} back {} buffer {} blend {} span {} (in sorted pass {})  span verts/frame {}",
+                     g.brk[0] / 60, g.brk[1] / 60, g.brk[2] / 60, g.brk[3] / 60, g.brk[4] / 60, g.brk[7] / 60, g.brk[8] / 60,
+                     g.brk[5] / 60, g.brk[6] / 60, g.brk[9] / 60, g.spanSum / 60);
         for (uint64_t& v : g.brk) v = 0;
         g.spanSum = 0;
         g.profScene = g.profActors = g.items = g.profFrames = g.profFlush = g.profSort = g.profZones = 0;
