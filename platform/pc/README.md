@@ -24,3 +24,16 @@ offscreen (Mesa llvmpipe) with `BBTIME_PROFILE=1`: draw counts and CPU phases ar
 
 CPU per frame outside the renderer is small on a PC (tick ~0.1–0.5 ms, actor posing ~0.6–1.5 ms), so splitting it
 over more cores would not lower the frame time measurably. The Vulkan renderer is unchanged.
+
+## On a real GPU (RTX 4060 Laptop through WSLg, `gpu-host.sh`)
+
+`gpu-host.sh` runs the chroot build on the WSL host with WSLg's Mesa d3d12 driver (OpenGL 4.2 on D3D12), 1280x960:
+
+| level | mode | scene (GL renderer CPU) | game frame (tick + pose + draw) | present |
+|---|---|---|---|---|
+| L05A1 | original | 0.4-0.7 ms, ~100 draws | 2.3-3.5 ms | 23-26 ms |
+| L05A1 | enhanced | 1.8 ms, ~520 draws | ~3.3 ms | ~22 ms |
+
+The game's own work per frame is a few ms; what is left is WSLg's window presentation (RDP-style copy of every
+frame), which a native Linux desktop does not have. More threads or a Vulkan rework would not change what a player
+sees on a PC, so the PC work stops here.
