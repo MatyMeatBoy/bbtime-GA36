@@ -12,6 +12,8 @@
 #include <tuple>
 #include <atomic>
 #include <thread>
+#include <map>
+#include <unordered_map>
 
 namespace bb::render {
 namespace {
@@ -20,7 +22,8 @@ constexpr const char* kVs3D = R"(#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUv;
 layout(location = 2) in vec4 aCol;
-layout(location = 3) in float aFogEnd;  // the mesh's own fog end (LiT Original: per-object D, start at 75 %), 0 = global
+layout(location = 3) in vec2 aFogLayer;  // x: the mesh's own fog end (LiT Original: per-object D, start at 75 %), 0 =
+                                         // global; y: its layer in the bound texture array (uArray)
 uniform mat4 uViewProj;
 uniform mat4 uView;
 uniform vec2 uLinearZ;  // near, far: LiT Original Fidelity depth = eye depth linear in screen space (bugs.exe glOrtho)
@@ -29,19 +32,23 @@ uniform bool uMeshFog;  // Original Fidelity: aFogEnd > 0 picks the mesh's range
 centroid out vec2 vUv;  // MSAA (Enhanced): never extrapolated outside the covered triangle (no-op without MSAA)
 out vec4 vCol;
 out float vFog;         // (end - dist) / (end - start): affine in the eye depth, so interpolated = per-pixel fog
+flat out float vLayer;
 void main() {
     vec4 p = vec4(aPos, 1.0);
     gl_Position = uViewProj * p;
     vUv = aUv;
     vCol = aCol;
     float dist = -(uView * p).z;
-    vec2 f = uMeshFog && aFogEnd > 0.0 ? vec2(0.75 * aFogEnd, aFogEnd) : uFog;
+    vLayer = aFogLayer.y;
+    vec2 f = uMeshFog && aFogLayer.x > 0.0 ? vec2(0.75 * aFogLayer.x, aFogLayer.x) : uFog;
     vFog = f.y > f.x ? (f.y - dist) / (f.y - f.x) : 1.0;
     if (uLinearZ.y > uLinearZ.x) gl_Position.z = (2.0 * (dist - uLinearZ.x) / (uLinearZ.y - uLinearZ.x) - 1.0) * gl_Position.w;
 })";
 
 constexpr const char* kFs3D = R"(#version 330 core
 uniform sampler2D uTex;
+uniform sampler2DArray uTexArr;  // unit 1: same-size scene textures as layers (one bind for many textures)
+uniform bool uArray;
 uniform float uAlphaRef;   // texels below are discarded (AlphaTest); negative = off
 uniform bool uFogOn;       // fogged layer (the background layer never is)
 uniform vec3 uFogColor;
@@ -56,14 +63,15 @@ uniform bool uUvClamp;     // Enhanced non-tiling translucent mesh: UVs clamped 
 centroid in vec2 vUv;
 in vec4 vCol;
 in float vFog;
+flat in float vLayer;
 out vec4 oCol;
 void main() {
     vec2 uv = vUv;
     if (uUvClamp) {
-        vec2 h = 0.5 / vec2(textureSize(uTex, 0));
+        vec2 h = 0.5 / vec2(uArray ? textureSize(uTexArr, 0).xy : textureSize(uTex, 0));
         uv = clamp(uv, h, 1.0 - h);
     }
-    vec4 t = texture(uTex, uv);
+    vec4 t = uArray ? texture(uTexArr, vec3(uv, vLayer)) : texture(uTex, uv);
     float luma = floor(dot(t.rgb * 255.0, vec3(0.299, 0.587, 0.114)) + 1e-3) / 255.0;
     vec4 vc = vCol;
     if (uAdditive == 3) {
@@ -162,10 +170,17 @@ GLuint makeTexture(uint32_t w, uint32_t h, const void* rgba, bool mips) {
 struct State {
     GLint uFogOn = -1, uMeshFog = -1;
     GLuint sceneFog = 0, actorFog = 0;            // per-vertex fog end streams (attribute 3) of the two VAOs
-    std::vector<float> fogTmp;
+    std::vector<glm::vec2> fogTmp;
+    GLint uArray = -1;
+    // Texture arrays: scene textures grouped by size (2+ of a size), uploaded again as layers of one GL_TEXTURE_2D_ARRAY
+    // each (mipmaps and REPEAT per layer as the 2-D ones, so the picture is the same); a mesh drawing a 2-D texture
+    // found here binds its array and passes the layer per vertex. BBTIME_NOARRAY=1: 2-D textures only.
+    std::unordered_map<GLuint, std::pair<GLuint, float>> arrayOf;
+    std::vector<GLuint> arrays;
+    bool noArray = std::getenv("BBTIME_NOARRAY") != nullptr;
     std::vector<Vertex> sceneVerts, sortVerts;    // scene vertices (CPU copy); this frame's depth-sorted triangles
     std::vector<uint32_t> sceneIdx;
-    std::vector<float> sortFog;
+    std::vector<glm::vec2> sortFog;
     GLuint sortVao = 0, sortVbo = 0, sortFogVbo = 0;
     size_t sortCap = 0;
     // A run of draws with one GL state goes out as one glMultiDrawElementsBaseVertex.
@@ -178,13 +193,20 @@ struct State {
 };
 State g;
 
-void fogStream(GLuint vao, GLuint& buf, const std::vector<float>& f, GLenum usage) {
+// (fog end, array layer) of a mesh drawing texture `tex` (a 2-D scene texture id).
+glm::vec2 fogLayer(float fogEnd, GLuint tex, int32_t textureAnim) {
+    if (textureAnim < 0)
+        if (const auto it = g.arrayOf.find(tex); it != g.arrayOf.end()) return {fogEnd, it->second.second};
+    return {fogEnd, 0.0f};
+}
+
+void fogStream(GLuint vao, GLuint& buf, const std::vector<glm::vec2>& f, GLenum usage) {
     if (!buf) glGenBuffers(1, &buf);
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, buf);
-    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(std::max<size_t>(f.size(), 1) * sizeof(float)), f.empty() ? nullptr : f.data(), usage);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(std::max<size_t>(f.size(), 1) * sizeof(glm::vec2)), f.empty() ? nullptr : f.data(), usage);
     glEnableVertexAttribArray(3);
-    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(float), nullptr);
+    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(glm::vec2), nullptr);
     glBindVertexArray(0);
 }
 
@@ -285,6 +307,10 @@ std::string Renderer::init(const WindowConfig& cfg) {
     uFog_ = glGetUniformLocation(prog3D_, "uFog");
     g.uFogOn = glGetUniformLocation(prog3D_, "uFogOn");
     g.uMeshFog = glGetUniformLocation(prog3D_, "uMeshFog");
+    g.uArray = glGetUniformLocation(prog3D_, "uArray");
+    glUseProgram(prog3D_);
+    glUniform1i(glGetUniformLocation(prog3D_, "uTex"), 0);
+    glUniform1i(glGetUniformLocation(prog3D_, "uTexArr"), 1);
     uFogColor_ = glGetUniformLocation(prog3D_, "uFogColor");
     uAdditive_ = glGetUniformLocation(prog3D_, "uAdditive");
     uColorScale_ = glGetUniformLocation(prog3D_, "uColorScale");
@@ -337,6 +363,8 @@ void Renderer::freeScene() {
     glDeleteVertexArrays(2, vaos);
     sceneVbo_ = sceneIbo_ = sceneVao_ = actorVbo_ = actorIbo_ = actorVao_ = g.sceneFog = g.actorFog = 0;
     g.sceneVerts.clear(), g.sceneIdx.clear();
+    glDeleteTextures(GLsizei(g.arrays.size()), g.arrays.data());
+    g.arrays.clear(), g.arrayOf.clear();
 }
 
 // Fills the rgb of fully transparent texels from opaque neighbours (alpha stays 0), so bilinear filtering and
@@ -401,9 +429,32 @@ void Renderer::uploadScene(const Scene& scene) {
         const bool valid = t.width && t.height && t.rgba.size() == size_t(t.width) * t.height * 4;
         sceneTextures_.push_back(!valid ? 0 : makeTexture(t.width, t.height, bled[i].empty() ? t.rgba.data() : bled[i].data(), true));
     }
+    if (!g.noArray) {
+        std::map<std::pair<uint32_t, uint32_t>, std::vector<size_t>> bySize;
+        for (size_t i = 0; i < scene.textures.size(); ++i)
+            if (sceneTextures_[i]) bySize[{scene.textures[i].width, scene.textures[i].height}].push_back(i);
+        for (const auto& [wh, list] : bySize) {
+            if (list.size() < 2) continue;
+            GLuint a;
+            glGenTextures(1, &a);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, a);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, GLsizei(wh.first), GLsizei(wh.second), GLsizei(list.size()), 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+            for (size_t l = 0; l < list.size(); ++l) {
+                const size_t i = list[l];
+                glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, GLint(l), GLsizei(wh.first), GLsizei(wh.second), 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                bled[i].empty() ? scene.textures[i].rgba.data() : bled[i].data());
+                g.arrayOf[sceneTextures_[i]] = {a, float(l)};
+            }
+            glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+            g.arrays.push_back(a);
+        }
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    }
     if (g.profOn)
-        std::println(stderr, "gl3 upload: bleed {:.0f} ms ({} threads), textures {:.0f} ms", double(loadT1 - loadT0) / 1e6,
-                     std::thread::hardware_concurrency(), double(SDL_GetTicksNS() - loadT1) / 1e6);
+        std::println(stderr, "gl3 upload: bleed {:.0f} ms ({} threads), textures {:.0f} ms, {} arrays", double(loadT1 - loadT0) / 1e6,
+                     std::thread::hardware_concurrency(), double(SDL_GetTicksNS() - loadT1) / 1e6, g.arrays.size());
     auto glTex = [&](int32_t i) { return i >= 0 && size_t(i) < sceneTextures_.size() && sceneTextures_[size_t(i)] ? sceneTextures_[size_t(i)] : white_; };
     for (const TextureAnim& a : scene.textureAnims) {
         GpuTexAnim& g = texAnims_.emplace_back(GpuTexAnim{{}, a.startFrame, std::max(a.holdTicks, 1u)});
@@ -416,8 +467,8 @@ void Renderer::uploadScene(const Scene& scene) {
     appendMeshes(scene.meshes, sceneVao_, verts, idx, meshes_);
     zones_ = scene.zones;
     upload(sceneVao_, sceneVbo_, sceneIbo_, verts, idx, GL_STATIC_DRAW);
-    g.fogTmp.assign(verts.size(), 0.0f);
-    for (const GpuMesh& m : meshes_) std::fill_n(g.fogTmp.begin() + m.baseVertex, m.vertexCount, m.fogEnd);
+    g.fogTmp.assign(verts.size(), glm::vec2(0.0f));
+    for (const GpuMesh& m : meshes_) std::fill_n(g.fogTmp.begin() + m.baseVertex, m.vertexCount, fogLayer(m.fogEnd, m.texture, m.textureAnim));
     fogStream(sceneVao_, g.sceneFog, g.fogTmp, GL_STATIC_DRAW);
     g.sceneVerts = std::move(verts), g.sceneIdx = std::move(idx);
 }
@@ -431,7 +482,9 @@ void Renderer::appendMeshes(std::span<const Mesh> in, uint32_t vao, std::vector<
     order.resize(in.size());
     for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
     auto texOf = [&](const Mesh& m) {
-        return m.texture >= 0 && size_t(m.texture) < sceneTextures_.size() && sceneTextures_[size_t(m.texture)] ? sceneTextures_[size_t(m.texture)] : white_;
+        const GLuint t = m.texture >= 0 && size_t(m.texture) < sceneTextures_.size() && sceneTextures_[size_t(m.texture)] ? sceneTextures_[size_t(m.texture)] : white_;
+        const auto it = m.textureAnim < 0 ? g.arrayOf.find(t) : g.arrayOf.end();
+        return it != g.arrayOf.end() ? it->second.first : t;
     };
     auto cls = [](const Mesh& m) { return m.blend == Blend::Opaque ? 0 : m.blend == Blend::AlphaTest ? 1 : 2; };
     std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) {
@@ -498,8 +551,8 @@ void Renderer::setActorMeshes(std::span<const Mesh> meshes) {
     if (!actorVao_) glGenVertexArrays(1, &actorVao_);
     appendMeshes(meshes, actorVao_, actorVerts_, actorIdx_, actorMeshes_);
     upload(actorVao_, actorVbo_, actorIbo_, actorVerts_, actorIdx_, GL_STREAM_DRAW);  // orphans last frame's storage
-    g.fogTmp.assign(actorVerts_.size(), 0.0f);
-    for (const GpuMesh& m : actorMeshes_) std::fill_n(g.fogTmp.begin() + m.baseVertex, m.vertexCount, m.fogEnd);
+    g.fogTmp.assign(actorVerts_.size(), glm::vec2(0.0f));
+    for (const GpuMesh& m : actorMeshes_) std::fill_n(g.fogTmp.begin() + m.baseVertex, m.vertexCount, fogLayer(m.fogEnd, m.texture, m.textureAnim));
     fogStream(actorVao_, g.actorFog, g.fogTmp, GL_STREAM_DRAW);
 }
 
@@ -559,6 +612,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     glUniform1f(uTexGamma_, s.texGamma(texGamma_));
     glActiveTexture(GL_TEXTURE0);
     glBindSampler(0, original ? (linearOriginal_ ? sampLinear_ : sampNearest_) : sampTrilinear_);
+    glBindSampler(1, original ? (linearOriginal_ ? sampLinear_ : sampNearest_) : sampTrilinear_);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     // Front faces are CCW in engine space (scene.h); decoders emit that order. Double-sided primitives
@@ -576,7 +630,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     struct Batch {
         GLuint vao = 0, tex = 0;
         int additive = 0, blend = -1;  // blend: -1 off, 0 alpha, 1 add, 2 reverse-subtract
-        bool cull = false, back = false, fogOn = false, uvClamp = false, stream = false;
+        bool cull = false, back = false, fogOn = false, uvClamp = false, stream = false, array = false;
         float alphaRef = -1.0f;
         bool operator==(const Batch&) const = default;
     };
@@ -592,7 +646,11 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         if (!sentValid || sent.back != b.back) glUniformMatrix4fv(uViewProj_, 1, GL_FALSE, glm::value_ptr(b.back ? vpBack : vp3));
         if (!sentValid || sent.fogOn != b.fogOn) glUniform1i(g.uFogOn, b.fogOn);
         if (!sentValid || sent.cull != b.cull) b.cull ? glEnable(GL_CULL_FACE) : glDisable(GL_CULL_FACE);
-        if (!sentValid || sent.tex != b.tex) glBindTexture(GL_TEXTURE_2D, b.tex);
+        if (!sentValid || sent.tex != b.tex || sent.array != b.array) {
+            if (b.array) glActiveTexture(GL_TEXTURE1), glBindTexture(GL_TEXTURE_2D_ARRAY, b.tex), glActiveTexture(GL_TEXTURE0);
+            else glBindTexture(GL_TEXTURE_2D, b.tex);
+        }
+        if (!sentValid || sent.array != b.array) glUniform1i(g.uArray, b.array);
         if (!sentValid || sent.uvClamp != b.uvClamp) glUniform1i(uUvClamp_, b.uvClamp);
         if (!sentValid || sent.alphaRef != b.alphaRef) glUniform1f(uAlphaRef_, b.alphaRef);
         if (!sentValid || sent.additive != b.additive) glUniform1i(uAdditive_, b.additive);
@@ -635,6 +693,8 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             const int32_t lt = size_t(m.textureAnim) < linkTex_.size() ? linkTex_[size_t(m.textureAnim)] : -1;
             b.tex = lt < 0 ? a.frames[(a.start + texTick_ / a.hold) % a.frames.size()]
                            : size_t(lt) < sceneTextures_.size() && sceneTextures_[size_t(lt)] ? sceneTextures_[size_t(lt)] : white_;
+        } else if (const auto it = g.arrayOf.find(m.texture); it != g.arrayOf.end()) {
+            b.tex = it->second.first, b.array = true;
         } else {
             b.tex = m.texture;
         }
@@ -656,7 +716,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             const std::vector<Vertex>& sv = m.vao == actorVao_ ? actorVerts_ : g.sceneVerts;
             const GLint at = GLint(g.sortVerts.size());
             for (uint32_t k = first; k < first + count; ++k) g.sortVerts.push_back(sv[size_t(m.baseVertex) + si[k]]);
-            g.sortFog.resize(g.sortVerts.size(), m.fogEnd);
+            g.sortFog.resize(g.sortVerts.size(), fogLayer(m.fogEnd, m.texture, m.textureAnim));
             if (g.counts.empty()) g.counts.push_back(0), g.offsets.push_back(nullptr), g.bases.push_back(at);
             g.counts[0] += GLsizei(count);
             return;
@@ -679,7 +739,7 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
             glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, rgba)));
             glBindBuffer(GL_ARRAY_BUFFER, g.sortFogVbo);
             glEnableVertexAttribArray(3);
-            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(float), nullptr);
+            glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(glm::vec2), nullptr);
             glBindVertexArray(0);
         }
         g.sortCap = std::max<size_t>(g.sortCap, 4096);
@@ -688,8 +748,8 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(g.sortCap * sizeof(Vertex)), nullptr, GL_STREAM_DRAW);  // orphan
         glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(g.sortVerts.size() * sizeof(Vertex)), g.sortVerts.data());
         glBindBuffer(GL_ARRAY_BUFFER, g.sortFogVbo);
-        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(g.sortCap * sizeof(float)), nullptr, GL_STREAM_DRAW);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(g.sortFog.size() * sizeof(float)), g.sortFog.data());
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(g.sortCap * sizeof(glm::vec2)), nullptr, GL_STREAM_DRAW);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(g.sortFog.size() * sizeof(glm::vec2)), g.sortFog.data());
         glBindBuffer(GL_ARRAY_BUFFER, 0);
     };
 
