@@ -405,6 +405,11 @@ public:
     void musicTick();
     // Overlay font tables (lit_overlay.cpp): 0x4ae3a8 byte -> 1-based glyph (Scene::overlayFont), 0x4ae4a8 pen advance.
     static uint8_t fontGlyph(uint8_t c);
+    // The speech clip playing (S[0x17] = 4): its id (2..65) and the ms since it started on the tick clock (subtitles).
+    std::optional<std::pair<uint8_t, uint32_t>> speechNow() const {
+        if (S[0x17] != 4 || speech_ < 2) return std::nullopt;
+        return std::pair{speech_, uint32_t(uint64_t(ticks - speechStart_) * 1000 / 30)};
+    }
     static uint8_t fontAdvance(uint8_t c);
 
     int health() const { return G[1]; }

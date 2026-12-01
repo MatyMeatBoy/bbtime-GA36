@@ -105,6 +105,7 @@ Settings parseSettings(std::string_view text, std::vector<std::string>* warnings
         else if (key == "push_r") ok = number(v, s.pushR, 0, 120);
         else if (key == "title_panel") ok = boolean(v, s.titlePanel);
         else if (key == "pad_labels") ok = number(v, s.padLabels, 0, 2);
+        else if (key == "subtitles") ok = boolean(v, s.subtitles);
         else if (key == "music_volume") ok = number(v, s.musicVolume, 0, 100);
         else if (key == "sfx_volume") ok = number(v, s.sfxVolume, 0, 100);
         else if (key == "lit_pad_preset") ok = number(v, s.litPadPreset, 0, 3);
@@ -180,6 +181,7 @@ std::string formatSettings(const Settings& s) {
     kv("push_r", s.pushR);
     kv("title_panel", s.titlePanel ? "true" : "false");
     kv("pad_labels", s.padLabels);
+    kv("subtitles", s.subtitles ? "true" : "false");
     kv("music_volume", s.musicVolume);
     kv("sfx_volume", s.sfxVolume);
     kv("lit_pad_preset", s.litPadPreset);

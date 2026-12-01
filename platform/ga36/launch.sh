@@ -44,9 +44,13 @@ for kv in "smooth = false" "far_draw = false" "stick_camera = false" "camera_inv
     grep -q "^${kv%% *} " "$ini" || echo "$kv" >> "$ini"
 done
 # rc11: every BBLIT / bbtime improvement starts off (as faithful as possible); once, for settings from earlier RCs.
-if ! grep -q "^extras_v = 2" "$ini"; then
+if ! grep -q "^extras_v = " "$ini"; then
     sed -i -e "s/^fidelity = .*/fidelity = original/" -e "s/^smooth = .*/smooth = false/" -e "s/^far_draw = .*/far_draw = false/"         -e "s/^stick_camera = .*/stick_camera = false/" -e "s/^jump_buffer = .*/jump_buffer = 0/" -e "s/^title_logo = .*/title_logo = 100/"         -e "s/^push_r = .*/push_r = 0/" -e "s/^title_panel = .*/title_panel = false/" "$ini"
     echo "extras_v = 2" >> "$ini"
+fi
+# rc12: 60 fps and the title panel fix are the port's (no gameplay change): on, once.
+if ! grep -q "^extras_v = 3" "$ini"; then
+    sed -i -e "s/^smooth = .*/smooth = true/" -e "s/^title_panel = .*/title_panel = true/" -e "s/^extras_v = .*/extras_v = 3/" "$ini"
 fi
 
 # EmulationStation (ClonDiClon) entry: description + the game's own title picture, added once to gamelist.xml.

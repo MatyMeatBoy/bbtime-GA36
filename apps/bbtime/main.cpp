@@ -1586,6 +1586,7 @@ struct App {
                 if (tbPlay) drawTbBoxes();  // letterbox bars + text-box rects, under the glyphs (0x464c30 / 0x4662f0)
                 if (play) drawLitBars();
                 drawOverlayText(play ? play->world.glyphs : tbPlay->world.glyphs);  // game text: drawn with --no-hud too
+                if (play && args.cfg.subtitles) drawSubtitles();
                 if (tbPlay) drawTbSprites();  // the HUD sheet sprites (game HUD)
                 if (play) {
                     if (const auto f = play->world.fadeOverlay(); f[3]) r.drawRect(0, 0, W, H, f.data());  // fade, A71 flash
@@ -1618,7 +1619,7 @@ struct App {
         w.overlayText = litOverlayRaw;
         padTexts(w.overlayText, lab);
     }
-    static constexpr int kExItems = 13;
+    static constexpr int kExItems = 14;
     std::string exValue(int i) const {
         const auto yn = [](bool b) { return std::string(b ? "SI" : "NO"); };
         switch (i) {
@@ -1633,6 +1634,7 @@ struct App {
         case 8: return yn(overlay);
         case 9: return std::format("{} FPS", args.cfg.fpsCap);
         case 12: return args.cfg.padLabels == 1 ? "PLAYSTATION" : args.cfg.padLabels == 2 ? "XBOX" : "CONSOLA";
+        case 13: return !args.cfg.subtitles ? "NO" : subs.empty() && subsLang >= 0 ? "SIN ARCHIVO" : "SI";
         default: return "";
         }
     }
@@ -1658,6 +1660,7 @@ struct App {
             args.cfg.fpsCap = caps[(k + 5 + dir) % 5];
             break;
         }
+        case 13: args.cfg.subtitles = !args.cfg.subtitles; break;
         case 12:
             args.cfg.padLabels = (args.cfg.padLabels + 3 + dir) % 3;
             if (play && !litOverlayRaw.empty()) applyPadLabels(play->world);
@@ -1669,21 +1672,24 @@ struct App {
         st.fidelity = s.fidelity == Fidelity::Enhanced ? "enhanced" : "original";
         st.smooth = smooth, st.stickCamera = args.cfg.stickCamera, st.cameraInvert = args.cfg.cameraInvert;
         st.jumpBuffer = args.cfg.jumpBuffer, st.farDraw = args.cfg.farDraw, st.titleLogo = args.cfg.titleLogo;
-        st.pushR = args.cfg.pushR, st.fpsCap = args.cfg.fpsCap, st.titlePanel = args.cfg.titlePanel, st.padLabels = args.cfg.padLabels;
+        st.pushR = args.cfg.pushR, st.fpsCap = args.cfg.fpsCap, st.titlePanel = args.cfg.titlePanel, st.padLabels = args.cfg.padLabels, st.subtitles = args.cfg.subtitles;
         if (const std::string err = bbtime::saveSettings(st); !err.empty()) std::println(stderr, "bbtime: {}", err);
     }
     // Shown order: the improvements (BBLIT-Remaster / bbtime / this port; every one NO = the 1999 PC game), then the
     // port's own tools. Values are item ids (exValue / exChange).
-    static constexpr int kExOrder[kExItems] = {0, 1, 4, 5, 6, 2, 3, 7, 12, 8, 9, 10, 11};
-    // Section titles before shown positions 0 (picture improvements), 5 (gameplay improvements), 8 (controls), 9 (port).
+    // Item 13 (subtitles) is left out while there is no subtitle file maker in the package (tools/subs, paused).
+    static constexpr int kExShown = 13;
+    static constexpr int kExOrder[kExShown] = {0, 4, 5, 2, 3, 7, 12, 1, 6, 9, 8, 10, 11};
+    // Section titles: picture / gameplay improvements (BBLIT / bbtime, off = the 1999 game), controls, and the port's
+    // own options (60 fps and the title panel fix change no gameplay: on by default).
     static constexpr std::pair<int, const char*> kExHeads[4] = {
-        {0, "IMAGEN - MEJORAS BBLIT / BBTIME (NO = ORIGINAL)"}, {5, "JUEGO - MEJORAS BBLIT (NO = ORIGINAL)"},
-        {8, "CONTROLES"}, {9, "PORT"}};
+        {0, "IMAGEN - MEJORAS BBLIT / BBTIME (NO = ORIGINAL)"}, {3, "JUEGO - MEJORAS BBLIT (NO = ORIGINAL)"},
+        {6, "CONTROLES"}, {7, "PORT"}};
     void exButton(uint8_t b) {
         const int pos = int(std::ranges::find(kExOrder, exSel) - std::begin(kExOrder));
         switch (b) {
-        case SDL_GAMEPAD_BUTTON_DPAD_UP: exSel = kExOrder[(pos + kExItems - 1) % kExItems]; break;
-        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: exSel = kExOrder[(pos + 1) % kExItems]; break;
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: exSel = kExOrder[(pos + kExShown - 1) % kExShown]; break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: exSel = kExOrder[(pos + 1) % kExShown]; break;
         case SDL_GAMEPAD_BUTTON_DPAD_LEFT: exChange(-1); break;
         case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: case SDL_GAMEPAD_BUTTON_SOUTH: exChange(1); break;
         case SDL_GAMEPAD_BUTTON_EAST: case SDL_GAMEPAD_BUTTON_BACK: case SDL_GAMEPAD_BUTTON_START: menuOpen = false; break;
@@ -1694,10 +1700,11 @@ struct App {
         static const char* const names[kExItems] = {"COLOR, FILTRO Y FOV", "60 FPS SUAVE", "CAMARA STICK DERECHO", "AYUDA DE SALTO",
                                                     "DISTANCIA AMPLIADA", "LOGO DEL TITULO DELANTE", "RECUADRO DE PARTIDAS ENTERO",
                                                     "BUGS FUERA DE LA PIEDRA", "CONTADOR FPS", "LIMITE DE FPS (SUAVE)",
-                                                    "VOLVER AL MENU DE BBTIME", "SALIR DEL JUEGO", "NOMBRES DE BOTONES"};
+                                                    "VOLVER AL MENU DE BBTIME", "SALIR DEL JUEGO", "NOMBRES DE BOTONES",
+                                                    "SUBTITULOS"};
         static const char* const help[kExItems] = {
             "BBTIME: COLOR, FILTRO Y FOV NUEVOS (ORIGINAL = PC 1999)",
-            "BBTIME: INTERPOLA ENTRE LOS 30 TICKS, UN CUADRO POR REFRESCO",
+            "PORT: INTERPOLA ENTRE LOS 30 TICKS (EL JUEGO SIGUE A 30)",
             "BBLIT: GIRA LA CAMARA CON EL STICK DERECHO (COMO L2/R2)",
             "BBLIT: GUARDA EL SALTO PULSADO JUSTO ANTES DE CAER",
             "BBLIT: MAS SALAS Y OBJETOS LEJANOS, CIELO DE FONDO",
@@ -1708,7 +1715,8 @@ struct App {
             "TOPE DE CUADROS CON 60 FPS SUAVE: PAREJO MEJOR QUE IRREGULAR",
             "MENU DE JUEGOS DE BBTIME (LOST IN TIME / TIME BUSTERS)",
             "VUELVE A EMULATIONSTATION",
-            "TEXTOS DEL JUEGO: CONSOLA (B A Y X), PLAYSTATION O XBOX"};
+            "TEXTOS DEL JUEGO: CONSOLA (B A Y X), PLAYSTATION O XBOX",
+            "PORT: TEXTO DE LAS VOCES (lit/subtitulos_es.txt)"};
         const int sc = std::max(1, r.height() / 240);
         const float W = float(r.width()), H = float(r.height()), lh = float(11 * sc), x0 = W * 0.08f, y0 = H * 0.10f;
         static constexpr uint8_t kShade[4] = {0, 0, 24, 210}, kBar[4] = {200, 110, 0, 255}, kText[4] = {255, 255, 255, 255},
@@ -1718,7 +1726,7 @@ struct App {
         r.drawText(x0, H * 0.05f, sc, "OPCIONES   A / SELECT CIERRA", kVal);
         const float step = lh + float(sc), headStep = lh * 0.8f;
         float y = y0;
-        for (int pos = 0; pos < kExItems; ++pos) {
+        for (int pos = 0; pos < kExShown; ++pos) {
             const int i = kExOrder[pos];
             for (const auto& [at, title] : kExHeads)
                 if (at == pos) r.drawText(x0, y + float(3 * sc), std::max(1, sc - 1), title, kHead), y += headStep;
@@ -2238,6 +2246,73 @@ struct App {
                         float(tx.width) * ssx, float(tx.height) * ssy, s.fidelity == Fidelity::Enhanced,
                         g.pal < 5 ? kPal[g.pal] : kWhite);
         }
+    }
+    // Subtitles (the game has none): lines made from the player's own speech file by tools/subs/lit_subs.py, read from
+    // <lit root>/subtitulos_<lang>.txt ("id TAB start ms TAB end ms TAB text", UTF-8), shown with the game's own font
+    // (Latin-1 glyphs) under the picture while that speech clip plays (LitWorld::speechNow).
+    struct SubLine { uint8_t id; uint32_t from, to; std::string text; };  // text: Latin-1 script bytes
+    std::vector<SubLine> subs;
+    int subsLang = -1;
+    void loadSubtitles() {
+        subsLang = args.cfg.litLanguage;
+        subs.clear();
+        static constexpr const char* kTag[6] = {"en", "fr", "de", "es", "it", "nl"};
+        const fs::path f = args.roots[0] / std::format("subtitulos_{}.txt", kTag[std::clamp(subsLang, 0, 5)]);
+        std::ifstream in(f);
+        for (std::string line; std::getline(in, line);) {
+            if (line.empty() || line[0] == '#') continue;
+            unsigned id = 0, a = 0, b = 0;
+            int n = 0;
+            if (std::sscanf(line.c_str(), "%u\t%u\t%u\t%n", &id, &a, &b, &n) < 3 || n <= 0) continue;
+            std::string t;  // UTF-8 -> Latin-1 (the font's accented glyphs); other code points dropped
+            for (size_t i = size_t(n); i < line.size(); ++i) {
+                const uint8_t c = uint8_t(line[i]);
+                if (c < 0x80) { if (c != '\r') t += char(c); }
+                else if ((c & 0xe0) == 0xc0 && i + 1 < line.size()) {
+                    const unsigned cp = (c & 0x1fu) << 6 | (uint8_t(line[i + 1]) & 0x3fu);
+                    if (cp < 0x100) t += char(cp);
+                    ++i;
+                } else while (i + 1 < line.size() && (uint8_t(line[i + 1]) & 0xc0) == 0x80) ++i;
+            }
+            subs.push_back({uint8_t(id), a, b, std::move(t)});
+        }
+        if (!subs.empty()) std::println(stderr, "bbtime: {} subtitle lines from {}", subs.size(), f.string());
+    }
+    void drawSubtitles() {
+        if (subsLang != args.cfg.litLanguage) loadSubtitles();
+        const auto now = play->world.speechNow();
+        if (!now || subs.empty()) return;
+        const SubLine* cur = nullptr;
+        for (const SubLine& l : subs)
+            if (l.id == now->first && now->second >= l.from && now->second < l.to + 400) cur = &l;  // held a little
+        if (!cur) return;
+        // Word wrap in the exe's 512-wide overlay space (pen advances), at most 3 lines, centred near the bottom.
+        constexpr int kMaxW = 440;
+        std::vector<std::string> rows(1);
+        auto width = [](const std::string& s) { int w = 0; for (char c : s) w += bb::game::LitWorld::fontAdvance(uint8_t(c)); return w; };
+        for (size_t p = 0; p < cur->text.size();) {
+            const size_t q = std::min(cur->text.find(' ', p), cur->text.size());
+            const std::string word = cur->text.substr(p, q - p);
+            const std::string trial = rows.back().empty() ? word : rows.back() + " " + word;
+            if (!rows.back().empty() && width(trial) > kMaxW) rows.push_back(word);
+            else rows.back() = trial;
+            p = q + 1;
+        }
+        if (rows.size() > 3) rows.resize(3);
+        std::vector<bb::game::OverlayGlyph> gl;
+        const int lineH = 13, y0 = 108 - lineH * int(rows.size() - 1);
+        for (size_t r_ = 0; r_ < rows.size(); ++r_) {
+            int x = -width(rows[r_]) / 2;
+            for (char c : rows[r_]) {
+                const uint8_t ch = uint8_t(c);
+                if (const uint8_t g = bb::game::LitWorld::fontGlyph(ch)) gl.push_back({ch, g, int16_t(x), int16_t(y0 + lineH * int(r_)), 0});
+                x += bb::game::LitWorld::fontAdvance(ch);
+            }
+        }
+        const float W = float(r.width()), H = float(r.height()), sy = H / 240.0f;
+        static constexpr uint8_t kBack[4] = {0, 0, 0, 140};
+        r.drawRect(0, H * 0.5f + float(y0 - 4) * sy, W, float(lineH * int(rows.size()) + 4) * sy, kBack);
+        drawOverlayText(gl);
     }
     // LiT cut-scene bars (0x44c4b0 -> 0x40c5e0 while G[0x36] != 0): black quads 480·|s|/240 tall in the exe's 640x480
     // screen, placed 5 past the edges with extents h - 1: 2|s| - 5 rows at the top, 2|s| - 6 at the bottom (Wine

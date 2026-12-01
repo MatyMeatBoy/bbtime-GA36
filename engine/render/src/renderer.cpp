@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <fstream>
 #include <print>
+#include <tuple>
+#include <atomic>
+#include <thread>
 
 namespace bb::render {
 namespace {
@@ -17,25 +20,30 @@ constexpr const char* kVs3D = R"(#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUv;
 layout(location = 2) in vec4 aCol;
+layout(location = 3) in float aFogEnd;  // the mesh's own fog end (LiT Original: per-object D, start at 75 %), 0 = global
 uniform mat4 uViewProj;
 uniform mat4 uView;
 uniform vec2 uLinearZ;  // near, far: LiT Original Fidelity depth = eye depth linear in screen space (bugs.exe glOrtho)
+uniform vec2 uFog;      // global linear fog start, end; end <= start = off
+uniform bool uMeshFog;  // Original Fidelity: aFogEnd > 0 picks the mesh's range
 centroid out vec2 vUv;  // MSAA (Enhanced): never extrapolated outside the covered triangle (no-op without MSAA)
 out vec4 vCol;
-out float vDist;
+out float vFog;         // (end - dist) / (end - start): affine in the eye depth, so interpolated = per-pixel fog
 void main() {
     vec4 p = vec4(aPos, 1.0);
     gl_Position = uViewProj * p;
     vUv = aUv;
     vCol = aCol;
-    vDist = -(uView * p).z;
-    if (uLinearZ.y > uLinearZ.x) gl_Position.z = (2.0 * (vDist - uLinearZ.x) / (uLinearZ.y - uLinearZ.x) - 1.0) * gl_Position.w;
+    float dist = -(uView * p).z;
+    vec2 f = uMeshFog && aFogEnd > 0.0 ? vec2(0.75 * aFogEnd, aFogEnd) : uFog;
+    vFog = f.y > f.x ? (f.y - dist) / (f.y - f.x) : 1.0;
+    if (uLinearZ.y > uLinearZ.x) gl_Position.z = (2.0 * (dist - uLinearZ.x) / (uLinearZ.y - uLinearZ.x) - 1.0) * gl_Position.w;
 })";
 
 constexpr const char* kFs3D = R"(#version 330 core
 uniform sampler2D uTex;
 uniform float uAlphaRef;   // texels below are discarded (AlphaTest); negative = off
-uniform vec2 uFog;         // linear fog start, end; end <= start = off
+uniform bool uFogOn;       // fogged layer (the background layer never is)
 uniform vec3 uFogColor;
 uniform int uAdditive;     // 1: additive/subtractive surfaces fade to black, not to the fog colour; 2: PC ABR-2 texel
                            // alpha = trunc luma of the raw texel (bugs.exe 0x420d10 case 2), alpha-blended, fog to black;
@@ -47,7 +55,7 @@ uniform float uTexGamma;   // != 1: PC texel curve floor(256·(c/256)^g) on the 
 uniform bool uUvClamp;     // Enhanced non-tiling translucent mesh: UVs clamped half a texel inside (no wrap seam)
 centroid in vec2 vUv;
 in vec4 vCol;
-in float vDist;
+in float vFog;
 out vec4 oCol;
 void main() {
     vec2 uv = vUv;
@@ -69,8 +77,8 @@ void main() {
     if (uAdditive == 2) c = vec4(0.0, 0.0, 0.0, luma * vCol.a);
     c.rgb = min(c.rgb * uColorScale, vec3(1.0));
     if (c.a < uAlphaRef) discard;
-    if (uFog.y > uFog.x) {
-        float f = clamp((uFog.y - vDist) / (uFog.y - uFog.x), 0.0, 1.0);
+    if (uFogOn && vFog < 1.0) {
+        float f = clamp(vFog, 0.0, 1.0);
         if (uAdditive == 3) c.a *= f;
         else c.rgb = mix(uAdditive != 0 ? vec3(0.0) : uFogColor, c.rgb, f);
     }
@@ -148,6 +156,36 @@ GLuint makeTexture(uint32_t w, uint32_t h, const void* rgba, bool mips) {
     if (mips) glGenerateMipmap(GL_TEXTURE_2D);
     else glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
     return t;
+}
+
+// Backend state the shared header has no slots for (one renderer per process).
+struct State {
+    GLint uFogOn = -1, uMeshFog = -1;
+    GLuint sceneFog = 0, actorFog = 0;            // per-vertex fog end streams (attribute 3) of the two VAOs
+    std::vector<float> fogTmp;
+    std::vector<Vertex> sceneVerts, sortVerts;    // scene vertices (CPU copy); this frame's depth-sorted triangles
+    std::vector<uint32_t> sceneIdx;
+    std::vector<float> sortFog;
+    GLuint sortVao = 0, sortVbo = 0, sortFogVbo = 0;
+    size_t sortCap = 0;
+    // A run of draws with one GL state goes out as one glMultiDrawElementsBaseVertex.
+    std::vector<GLsizei> counts;
+    std::vector<const void*> offsets;
+    std::vector<GLint> bases;
+    bool profOn = [] { const char* e = std::getenv("BBTIME_PROFILE"); return e && *e == '1'; }();
+    uint64_t profFrames = 0, items = 0, profScene = 0;
+    bool cpuCull = std::getenv("BBTIME_GPUCULL") == nullptr, noSort = std::getenv("BBTIME_NOSORT") != nullptr;
+};
+State g;
+
+void fogStream(GLuint vao, GLuint& buf, const std::vector<float>& f, GLenum usage) {
+    if (!buf) glGenBuffers(1, &buf);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(std::max<size_t>(f.size(), 1) * sizeof(float)), f.empty() ? nullptr : f.data(), usage);
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(float), nullptr);
+    glBindVertexArray(0);
 }
 
 } // namespace
@@ -245,6 +283,8 @@ std::string Renderer::init(const WindowConfig& cfg) {
     uLinearZ_ = glGetUniformLocation(prog3D_, "uLinearZ");
     uAlphaRef_ = glGetUniformLocation(prog3D_, "uAlphaRef");
     uFog_ = glGetUniformLocation(prog3D_, "uFog");
+    g.uFogOn = glGetUniformLocation(prog3D_, "uFogOn");
+    g.uMeshFog = glGetUniformLocation(prog3D_, "uMeshFog");
     uFogColor_ = glGetUniformLocation(prog3D_, "uFogColor");
     uAdditive_ = glGetUniformLocation(prog3D_, "uAdditive");
     uColorScale_ = glGetUniformLocation(prog3D_, "uColorScale");
@@ -292,10 +332,11 @@ void Renderer::freeScene() {
     meshes_.clear();
     actorMeshes_.clear();
     texAnims_.clear();
-    const GLuint bufs[] = {sceneVbo_, sceneIbo_, actorVbo_, actorIbo_}, vaos[] = {sceneVao_, actorVao_};
-    glDeleteBuffers(4, bufs);
+    const GLuint bufs[] = {sceneVbo_, sceneIbo_, actorVbo_, actorIbo_, g.sceneFog, g.actorFog}, vaos[] = {sceneVao_, actorVao_};
+    glDeleteBuffers(6, bufs);
     glDeleteVertexArrays(2, vaos);
-    sceneVbo_ = sceneIbo_ = sceneVao_ = actorVbo_ = actorIbo_ = actorVao_ = 0;
+    sceneVbo_ = sceneIbo_ = sceneVao_ = actorVbo_ = actorIbo_ = actorVao_ = g.sceneFog = g.actorFog = 0;
+    g.sceneVerts.clear(), g.sceneIdx.clear();
 }
 
 // Fills the rgb of fully transparent texels from opaque neighbours (alpha stays 0), so bilinear filtering and
@@ -337,12 +378,32 @@ void Renderer::uploadScene(const Scene& scene) {
     colorScale_ = scene.colorScale;
     texGamma_ = scene.pcTexGamma;
     linearOriginal_ = scene.game == GameId::LostInTime;
-    for (const Texture& t : scene.textures) {
-        const bool valid = t.width && t.height && t.rgba.size() == size_t(t.width) * t.height * 4;
-        sceneTextures_.push_back(!valid       ? 0
-                                 : t.hasAlpha ? makeTexture(t.width, t.height, bleedTransparent(t).data(), true)
-                                              : makeTexture(t.width, t.height, t.rgba.data(), true));
+    // The transparent-texel bleed is pure CPU work per texture: done on every core first, then uploaded in order.
+    const uint64_t loadT0 = SDL_GetTicksNS();
+    std::vector<std::vector<uint8_t>> bled(scene.textures.size());
+    {
+        std::atomic<size_t> next{0};
+        auto work = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < scene.textures.size();) {
+                const Texture& t = scene.textures[i];
+                if (t.hasAlpha && t.width && t.height && t.rgba.size() == size_t(t.width) * t.height * 4) bled[i] = bleedTransparent(t);
+            }
+        };
+        const unsigned n = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+        std::vector<std::thread> pool;
+        for (unsigned k = 1; k < n; ++k) pool.emplace_back(work);
+        work();
+        for (std::thread& th : pool) th.join();
     }
+    const uint64_t loadT1 = SDL_GetTicksNS();
+    for (size_t i = 0; i < scene.textures.size(); ++i) {
+        const Texture& t = scene.textures[i];
+        const bool valid = t.width && t.height && t.rgba.size() == size_t(t.width) * t.height * 4;
+        sceneTextures_.push_back(!valid ? 0 : makeTexture(t.width, t.height, bled[i].empty() ? t.rgba.data() : bled[i].data(), true));
+    }
+    if (g.profOn)
+        std::println(stderr, "gl3 upload: bleed {:.0f} ms ({} threads), textures {:.0f} ms", double(loadT1 - loadT0) / 1e6,
+                     std::thread::hardware_concurrency(), double(SDL_GetTicksNS() - loadT1) / 1e6);
     auto glTex = [&](int32_t i) { return i >= 0 && size_t(i) < sceneTextures_.size() && sceneTextures_[size_t(i)] ? sceneTextures_[size_t(i)] : white_; };
     for (const TextureAnim& a : scene.textureAnims) {
         GpuTexAnim& g = texAnims_.emplace_back(GpuTexAnim{{}, a.startFrame, std::max(a.holdTicks, 1u)});
@@ -355,25 +416,52 @@ void Renderer::uploadScene(const Scene& scene) {
     appendMeshes(scene.meshes, sceneVao_, verts, idx, meshes_);
     zones_ = scene.zones;
     upload(sceneVao_, sceneVbo_, sceneIbo_, verts, idx, GL_STATIC_DRAW);
+    g.fogTmp.assign(verts.size(), 0.0f);
+    for (const GpuMesh& m : meshes_) std::fill_n(g.fogTmp.begin() + m.baseVertex, m.vertexCount, m.fogEnd);
+    fogStream(sceneVao_, g.sceneFog, g.fogTmp, GL_STATIC_DRAW);
+    g.sceneVerts = std::move(verts), g.sceneIdx = std::move(idx);
 }
 
 void Renderer::appendMeshes(std::span<const Mesh> in, uint32_t vao, std::vector<Vertex>& verts, std::vector<uint32_t>& idx,
                             std::vector<GpuMesh>& out) const {
-    for (const Mesh& m : in) {
+    // Opaque / alpha-tested meshes grouped by GL state (depth-tested: their order does not change the picture), so
+    // equal-state meshes are neighbours and drawScene merges them into one multi-draw; translucent ones keep their
+    // order (sorted per triangle when drawn). BBTIME_NOSORT=1: as loaded.
+    static thread_local std::vector<uint32_t> order;
+    order.resize(in.size());
+    for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+    auto texOf = [&](const Mesh& m) {
+        return m.texture >= 0 && size_t(m.texture) < sceneTextures_.size() && sceneTextures_[size_t(m.texture)] ? sceneTextures_[size_t(m.texture)] : white_;
+    };
+    auto cls = [](const Mesh& m) { return m.blend == Blend::Opaque ? 0 : m.blend == Blend::AlphaTest ? 1 : 2; };
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) {
+        const Mesh &a = in[x], &b = in[y];
+        if (cls(a) != cls(b)) return cls(a) < cls(b);
+        if (cls(a) == 2 || g.noSort) return false;
+        return std::tuple(a.background, texOf(a), a.textureAnim, a.twoSided, a.farClip, a.zone) <
+               std::tuple(b.background, texOf(b), b.textureAnim, b.twoSided, b.farClip, b.zone);
+    });
+    for (const uint32_t oi : order) {
+        const Mesh& m = in[oi];
         if (m.vertices.empty() || m.indices.empty()) continue;
-        glm::vec3 lo(m.vertices[0].pos[0], m.vertices[0].pos[1], m.vertices[0].pos[2]), hi = lo;
-        for (const Vertex& v : m.vertices) {
-            lo = glm::min(lo, glm::vec3(v.pos[0], v.pos[1], v.pos[2]));
-            hi = glm::max(hi, glm::vec3(v.pos[0], v.pos[1], v.pos[2]));
-        }
         const bool texOk = m.texture >= 0 && size_t(m.texture) < sceneTextures_.size() && sceneTextures_[size_t(m.texture)];
         const bool animOk = m.textureAnim >= 0 && size_t(m.textureAnim) < texAnims_.size() && !texAnims_[size_t(m.textureAnim)].frames.empty();
-        const bool unitUv = std::ranges::all_of(m.vertices, [](const Vertex& v) {
+        const bool translucent = m.blend != Blend::Opaque && m.blend != Blend::AlphaTest;
+        const bool unitUv = translucent && std::ranges::all_of(m.vertices, [](const Vertex& v) {
             return v.uv[0] >= -1e-4f && v.uv[0] <= 1.0001f && v.uv[1] >= -1e-4f && v.uv[1] <= 1.0001f;
         });
         out.push_back({texOk ? sceneTextures_[size_t(m.texture)] : white_, m.blend, m.twoSided, int32_t(verts.size()),
-                       uint32_t(idx.size()), uint32_t(m.indices.size()), (lo + hi) * 0.5f, vao, animOk ? m.textureAnim : -1, m.zone,
-                       m.late, m.background, m.farClip, m.fogEnd, triCentroids(m), unitUv});
+                       uint32_t(idx.size()), uint32_t(m.indices.size()), glm::vec3(0.0f), vao, animOk ? m.textureAnim : -1, m.zone,
+                       m.late, m.background, m.farClip, m.fogEnd, triCentroids(m), unitUv, uint32_t(m.vertices.size()), {}});
+        if (!m.twoSided && !out.back().tris.empty()) {  // plane (n, n.a) per triangle for the CPU back-face cull
+            std::vector<glm::vec4>& pl = out.back().planes;
+            pl.reserve(m.indices.size() / 3);
+            auto P = [&](uint32_t i) { return glm::vec3(m.vertices[i].pos[0], m.vertices[i].pos[1], m.vertices[i].pos[2]); };
+            for (size_t k = 0; k + 2 < m.indices.size(); k += 3) {
+                const glm::vec3 a = P(m.indices[k]), n = glm::cross(P(m.indices[k + 1]) - a, P(m.indices[k + 2]) - a);
+                pl.emplace_back(n, glm::dot(n, a));
+            }
+        }
         verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
         idx.insert(idx.end(), m.indices.begin(), m.indices.end());
     }
@@ -410,6 +498,9 @@ void Renderer::setActorMeshes(std::span<const Mesh> meshes) {
     if (!actorVao_) glGenVertexArrays(1, &actorVao_);
     appendMeshes(meshes, actorVao_, actorVerts_, actorIdx_, actorMeshes_);
     upload(actorVao_, actorVbo_, actorIbo_, actorVerts_, actorIdx_, GL_STREAM_DRAW);  // orphans last frame's storage
+    g.fogTmp.assign(actorVerts_.size(), 0.0f);
+    for (const GpuMesh& m : actorMeshes_) std::fill_n(g.fogTmp.begin() + m.baseVertex, m.vertexCount, m.fogEnd);
+    fogStream(actorVao_, g.actorFog, g.fogTmp, GL_STREAM_DRAW);
 }
 
 uint32_t Renderer::createImage(const Texture& t) {
@@ -450,60 +541,156 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     const bool zoned = walkZones(zones_, vp3, zoneView_, zoneTable_, zoneDrawn_);
     auto shown = [&](const GpuMesh& m) { return !zoned || m.zone < 0 || zoneDrawn_[size_t(m.zone)]; };
     glUseProgram(prog3D_);
-    glUniformMatrix4fv(uViewProj_, 1, GL_FALSE, glm::value_ptr(vp3));
+    glUniformMatrix4fv(uViewProj_, 1, GL_FALSE, glm::value_ptr(vp3));  // the batches set it again (sent state)
     glUniformMatrix4fv(uView_, 1, GL_FALSE, glm::value_ptr(view));
     const bool pcLit = original && linearOriginal_;  // bugs.exe depth and blended order (pc_order.h)
     glUniform2f(uLinearZ_, pcLit ? s.zNear : 0.0f, pcLit ? s.zFar : 0.0f);
-    // Fog per mesh: the background layer never (TB has no fog; it sits beyond any fog range), Mesh::fogEnd in Original
-    // Fidelity (LiT per-object D), else the scene's.
-    auto fog = [&](const GpuMesh& m) {
-        if (!s.fog || m.background) return glm::vec2(0.0f);
-        return original && m.fogEnd > 0.0f ? glm::vec2(0.75f * m.fogEnd, m.fogEnd) : glm::vec2(s.fogStart, s.fogEnd);
-    };
+    // Fog: the background layer never (TB has no fog; it sits beyond any fog range); the range per vertex (aFogEnd =
+    // Mesh::fogEnd, LiT per-object D in Original Fidelity) or the scene's (uFog), so it never splits a batch.
+    const glm::vec2 fogRange = s.fog ? glm::vec2(s.fogStart, s.fogEnd) : glm::vec2(0.0f);
+    glUniform2f(uFog_, fogRange.x, fogRange.y);
+    glUniform1i(g.uMeshFog, original);
     // The background layer's far plane: a TB dome with Mesh::farClip (0x465710 flag 0x2000000) clips at 64000, any
     // other at the world's zFar.
     const glm::mat4 vpBack = projection(s.vfovRad(), float(vp.w) / float(vp.h), s.zNear, std::max(s.zFar, 64000.0f)) * view;
+    const glm::vec3 eye = glm::vec3(glm::inverse(view)[3]);
     glUniform3fv(uFogColor_, 1, s.fogColor);
     glUniform1f(uColorScale_, s.colorScale(colorScale_));
     glUniform1f(uTexGamma_, s.texGamma(texGamma_));
     glActiveTexture(GL_TEXTURE0);
     glBindSampler(0, original ? (linearOriginal_ ? sampLinear_ : sampNearest_) : sampTrilinear_);
-    uint32_t boundVao = 0;
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     // Front faces are CCW in engine space (scene.h); decoders emit that order. Double-sided primitives
     // (LiT flag bit 1) come as twoSided meshes.
     glFrontFace(GL_CCW);
     glCullFace(GL_BACK);
+    const uint64_t prof0 = g.profOn ? SDL_GetTicksNS() : 0;
 
     auto pcSemi = [&](const GpuMesh& m) {
         return original && linearOriginal_ && (m.blend == Blend::Alpha || m.blend == Blend::Additive) &&
                (m.texture != white_ || m.textureAnim >= 0);
     };
-    // tri / tris: a run of the mesh's triangles (bugs.exe sorted pass); ref: alpha-test reference of a blended mesh.
-    auto draw = [&](const GpuMesh& m, uint32_t tri = 0, uint32_t tris = UINT32_MAX, float ref = -1.0f) {
-        if (m.vao != boundVao) glBindVertexArray(boundVao = m.vao);
-        if (m.background) glUniformMatrix4fv(uViewProj_, 1, GL_FALSE, glm::value_ptr(m.farClip > 0.0f ? vpBack : vp3));
-        const glm::vec2 f = fog(m);
-        glUniform2f(uFog_, f.x, f.y);
-        if (m.twoSided) glDisable(GL_CULL_FACE);
-        else glEnable(GL_CULL_FACE);
+    // GL state of a draw; consecutive draws with equal state go out as one multi-draw (index ranges + base vertices,
+    // their order kept), and a state is only sent where it differs from the last one.
+    struct Batch {
+        GLuint vao = 0, tex = 0;
+        int additive = 0, blend = -1;  // blend: -1 off, 0 alpha, 1 add, 2 reverse-subtract
+        bool cull = false, back = false, fogOn = false, uvClamp = false, stream = false;
+        float alphaRef = -1.0f;
+        bool operator==(const Batch&) const = default;
+    };
+    Batch cur, sent;
+    bool sentValid = false;
+    uint32_t items = 0;
+    // Sorted-stream batches are recorded (runs) and drawn once the stream is uploaded (drawRuns).
+    struct Run { Batch b; GLint first; GLsizei count; };
+    static std::vector<Run> runs;
+    auto emit = [&] {
+        const Batch& b = cur;
+        if (!sentValid || sent.vao != b.vao) glBindVertexArray(b.vao);
+        if (!sentValid || sent.back != b.back) glUniformMatrix4fv(uViewProj_, 1, GL_FALSE, glm::value_ptr(b.back ? vpBack : vp3));
+        if (!sentValid || sent.fogOn != b.fogOn) glUniform1i(g.uFogOn, b.fogOn);
+        if (!sentValid || sent.cull != b.cull) b.cull ? glEnable(GL_CULL_FACE) : glDisable(GL_CULL_FACE);
+        if (!sentValid || sent.tex != b.tex) glBindTexture(GL_TEXTURE_2D, b.tex);
+        if (!sentValid || sent.uvClamp != b.uvClamp) glUniform1i(uUvClamp_, b.uvClamp);
+        if (!sentValid || sent.alphaRef != b.alphaRef) glUniform1f(uAlphaRef_, b.alphaRef);
+        if (!sentValid || sent.additive != b.additive) glUniform1i(uAdditive_, b.additive);
+        if (!sentValid || sent.blend != b.blend) {
+            if (b.blend < 0) glDisable(GL_BLEND);
+            else {
+                glEnable(GL_BLEND);
+                // Destination alpha is kept at 1 so the window never turns see-through under a compositor.
+                if (b.blend == 0) glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+                else glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+                glBlendEquationSeparate(b.blend == 2 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
+            }
+        }
+        if (b.stream) glDrawArrays(GL_TRIANGLES, g.bases[0], g.counts[0]);  // the sorted stream: one contiguous run
+        else if (g.counts.size() == 1)
+            glDrawElementsBaseVertex(GL_TRIANGLES, g.counts[0], GL_UNSIGNED_INT, const_cast<void*>(g.offsets[0]), g.bases[0]);
+        else
+            glMultiDrawElementsBaseVertex(GL_TRIANGLES, g.counts.data(), GL_UNSIGNED_INT, const_cast<const void* const*>(g.offsets.data()),
+                                          GLsizei(g.counts.size()), g.bases.data());
+        ++drawCalls_;
+        sent = b, sentValid = true;
+    };
+    auto flush = [&] {
+        if (g.counts.empty()) return;
+        if (cur.stream) runs.push_back({cur, g.bases[0], g.counts[0]});
+        else emit();
+        g.counts.clear(), g.offsets.clear(), g.bases.clear();
+    };
+    // tri / tris: a run of the mesh's triangles (bugs.exe sorted pass); ref: alpha-test reference of a blended mesh;
+    // noCull: back faces already dropped on the CPU; sorted: copied into the frame's sorted vertex stream.
+    auto draw = [&](const GpuMesh& m, bool blendOn, uint32_t tri = 0, uint32_t tris = UINT32_MAX, float ref = -1.0f,
+                    bool noCull = false, bool sorted = false) {
+        Batch b;
+        b.vao = sorted ? g.sortVao : m.vao;
+        b.back = m.background && m.farClip > 0.0f;
+        b.fogOn = s.fog && !m.background;
+        b.cull = !m.twoSided && !noCull;
         if (m.textureAnim >= 0) {
             const GpuTexAnim& a = texAnims_[size_t(m.textureAnim)];
             const int32_t lt = size_t(m.textureAnim) < linkTex_.size() ? linkTex_[size_t(m.textureAnim)] : -1;
-            glBindTexture(GL_TEXTURE_2D, lt < 0 ? a.frames[(a.start + texTick_ / a.hold) % a.frames.size()]
-                                         : size_t(lt) < sceneTextures_.size() && sceneTextures_[size_t(lt)] ? sceneTextures_[size_t(lt)] : white_);
+            b.tex = lt < 0 ? a.frames[(a.start + texTick_ / a.hold) % a.frames.size()]
+                           : size_t(lt) < sceneTextures_.size() && sceneTextures_[size_t(lt)] ? sceneTextures_[size_t(lt)] : white_;
         } else {
-            glBindTexture(GL_TEXTURE_2D, m.texture);
+            b.tex = m.texture;
         }
-        glUniform1i(uUvClamp_, !original && m.blend != Blend::Opaque && m.blend != Blend::AlphaTest && m.unitUv);
-        glUniform1f(uAlphaRef_, m.blend == Blend::AlphaTest ? 0.5f : ref);
+        b.uvClamp = !original && m.blend != Blend::Opaque && m.blend != Blend::AlphaTest && m.unitUv;
+        b.alphaRef = m.blend == Blend::AlphaTest ? 0.5f : ref;
         // Original Fidelity draws ABR 2 the way the PC exe's GL path does (luma alpha, SRC_ALPHA / 1-SRC_ALPHA), and
         // LiT's textured ABR 0/1/3 as bugs.exe's per-mode texel alpha (0x420d10), also alpha-blended.
-        glUniform1i(uAdditive_, pcSemi(m) ? 3 : original && m.blend == Blend::Subtract ? 2 : m.blend == Blend::Additive || m.blend == Blend::Subtract);
-        glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(std::min(m.indexCount - 3 * tri, 3 * tris)), GL_UNSIGNED_INT,
-                                 reinterpret_cast<void*>(size_t(m.firstIndex + 3 * tri) * sizeof(uint32_t)), m.baseVertex);
-        ++drawCalls_;
+        b.additive = pcSemi(m) ? 3 : original && m.blend == Blend::Subtract ? 2 : m.blend == Blend::Additive || m.blend == Blend::Subtract;
+        if (blendOn) {
+            const bool pcSub = original && m.blend == Blend::Subtract;
+            b.blend = m.blend == Blend::Alpha || pcSub || pcSemi(m) ? 0 : m.blend == Blend::Subtract && !pcSub ? 2 : 1;
+        }
+        b.stream = sorted;
+        const uint32_t count = std::min(m.indexCount - 3 * tri, 3 * tris), first = m.firstIndex + 3 * tri;
+        ++items;
+        if (!(b == cur)) flush(), cur = b;
+        if (sorted) {  // copy the triangles' vertices: always contiguous with the last run
+            const std::vector<uint32_t>& si = m.vao == actorVao_ ? actorIdx_ : g.sceneIdx;
+            const std::vector<Vertex>& sv = m.vao == actorVao_ ? actorVerts_ : g.sceneVerts;
+            const GLint at = GLint(g.sortVerts.size());
+            for (uint32_t k = first; k < first + count; ++k) g.sortVerts.push_back(sv[size_t(m.baseVertex) + si[k]]);
+            g.sortFog.resize(g.sortVerts.size(), m.fogEnd);
+            if (g.counts.empty()) g.counts.push_back(0), g.offsets.push_back(nullptr), g.bases.push_back(at);
+            g.counts[0] += GLsizei(count);
+            return;
+        }
+        g.counts.push_back(GLsizei(count));
+        g.offsets.push_back(reinterpret_cast<const void*>(size_t(first) * sizeof(uint32_t)));
+        g.bases.push_back(m.baseVertex);
+    };
+    // The sorted streams are filled while recording and uploaded before their draws: the translucent layer of each
+    // pass is recorded, uploaded, then drawn (record -> flush order is kept because the stream batch is drawn last).
+    auto uploadSorted = [&] {
+        if (g.sortVerts.empty()) return;
+        if (!g.sortVao) {
+            glGenVertexArrays(1, &g.sortVao), glGenBuffers(1, &g.sortVbo), glGenBuffers(1, &g.sortFogVbo);
+            glBindVertexArray(g.sortVao);
+            glBindBuffer(GL_ARRAY_BUFFER, g.sortVbo);
+            for (GLuint a = 0; a < 3; ++a) glEnableVertexAttribArray(a);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, pos)));
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, uv)));
+            glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, rgba)));
+            glBindBuffer(GL_ARRAY_BUFFER, g.sortFogVbo);
+            glEnableVertexAttribArray(3);
+            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(float), nullptr);
+            glBindVertexArray(0);
+        }
+        g.sortCap = std::max<size_t>(g.sortCap, 4096);
+        while (g.sortCap < g.sortVerts.size()) g.sortCap *= 2;
+        glBindBuffer(GL_ARRAY_BUFFER, g.sortVbo);
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(g.sortCap * sizeof(Vertex)), nullptr, GL_STREAM_DRAW);  // orphan
+        glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(g.sortVerts.size() * sizeof(Vertex)), g.sortVerts.data());
+        glBindBuffer(GL_ARRAY_BUFFER, g.sortFogVbo);
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(g.sortCap * sizeof(float)), nullptr, GL_STREAM_DRAW);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(g.sortFog.size() * sizeof(float)), g.sortFog.data());
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
     };
 
     // Per layer (Mesh::background: TB's OT layer 0, then the depth clear, then the world, 0x422eb0):
@@ -511,49 +698,70 @@ void Renderer::drawScene(const Camera& cam, const Settings& s) {
     // subtractive) per polygon back to front by mean eye z, the order bugs.exe draws its blended polygons in
     // (0x413440, pc_order.h), without depth writes outside bugs.exe's own blended pass (LiT Original Fidelity).
     const bool pcOrder = original && linearOriginal_;
-    auto blended = [&](const GpuMesh* m, uint32_t tri = 0, uint32_t tris = UINT32_MAX, float ref = -1.0f) {
-        // Destination alpha is kept at 1 so the window never turns see-through under a compositor.
-        const bool pcSub = original && m->blend == Blend::Subtract;
-        if (m->blend == Blend::Alpha || pcSub || pcSemi(*m)) glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-        else glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
-        glBlendEquationSeparate(m->blend == Blend::Subtract && !pcSub ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
-        draw(*m, tri, tris, ref);
-    };
+    static std::vector<const GpuMesh*> translucent;
+    static std::vector<PcTri> tris;
     for (const bool bg : {true, false}) {
-        if (!bg) glUniformMatrix4fv(uViewProj_, 1, GL_FALSE, glm::value_ptr(vp3));
-        glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
         for (Blend pass : {Blend::Opaque, Blend::AlphaTest})
             for (const std::vector<GpuMesh>* list : {&meshes_, &actorMeshes_})
                 for (const GpuMesh& m : *list)
-                    if (m.blend == pass && m.background == bg && shown(m)) draw(m);
-        std::vector<const GpuMesh*> translucent;
+                    if (m.blend == pass && m.background == bg && shown(m)) draw(m, false);
+        flush();
+        translucent.clear();
         for (const std::vector<GpuMesh>* list : {&meshes_, &actorMeshes_})
             for (const GpuMesh& m : *list)
                 if (m.blend != Blend::Opaque && m.blend != Blend::AlphaTest && m.background == bg && shown(m))
                     translucent.push_back(&m);
-        glEnable(GL_BLEND);
         glDepthMask(pcOrder ? GL_TRUE : GL_FALSE);
         // bugs.exe (LiT Original Fidelity, pc_order.h): untextured blended faces first, then layer 1 sorted per
         // triangle, then layer 2 (Mesh::late); all depth-writing, alpha test GREATER 0 except the sorted pass.
         constexpr float kGreater0 = 0.5f / 255.0f;
         auto apart = [&](const GpuMesh& m) { return pcOrder && ((m.texture == white_ && m.textureAnim < 0) || m.late); };
         for (const GpuMesh* m : translucent)
-            if (pcOrder && m->texture == white_ && m->textureAnim < 0 && !m->late) blended(m, 0, UINT32_MAX, kGreater0);
-        std::vector<PcTri> tris;
+            if (pcOrder && m->texture == white_ && m->textureAnim < 0 && !m->late) draw(*m, true, 0, UINT32_MAX, kGreater0);
+        flush();
+        tris.clear();
         const glm::vec4 zRow(view[0][2], view[1][2], view[2][2], view[3][2]);  // eye-space z of a world point
         for (uint32_t i = 0; i < translucent.size(); ++i) {
             const GpuMesh& m = *translucent[i];
             if (apart(m)) continue;
-            for (uint32_t t = 0; t < m.tris.size(); ++t) tris.push_back({glm::dot(zRow, glm::vec4(m.tris[t], 1.0f)), i, t});
+            // One-sided translucent faces: the back ones are dropped here (the sort visits every triangle anyway), so
+            // their runs draw without GL culling and merge with two-sided ones. BBTIME_GPUCULL=1: GL culling.
+            const bool cpu = g.cpuCull && m.planes.size() == m.tris.size();
+            for (uint32_t t = 0; t < m.tris.size(); ++t)
+                if (!cpu || glm::dot(glm::vec3(m.planes[t]), eye) > m.planes[t].w)
+                    tris.push_back({glm::dot(zRow, glm::vec4(m.tris[t], 1.0f)), i, t});
         }
-        drawPcSorted(tris, [&](uint32_t i, uint32_t t, uint32_t n) { blended(translucent[i], t, n); });
+        // Record the sorted runs into the stream (batches split only where the GL state changes), upload, then draw.
+        g.sortVerts.clear(), g.sortFog.clear();
+        runs.clear();
+        drawPcSorted(tris, [&](uint32_t i, uint32_t t, uint32_t n) {
+            const GpuMesh& m = *translucent[i];
+            draw(m, true, t, n, -1.0f, g.cpuCull && m.planes.size() == m.tris.size(), true);
+        });
+        flush();
+        uploadSorted();
+        sentValid = false;  // uploadSorted rebinds the VAO / array buffer: send the whole state again
+        for (const Run& r : runs) {
+            cur = r.b;
+            g.bases.assign(1, r.first), g.counts.assign(1, r.count);
+            emit();
+        }
+        runs.clear(), g.counts.clear(), g.bases.clear();
+        cur = Batch{};
         for (const GpuMesh* m : translucent)
-            if (pcOrder && m->late) blended(m, 0, UINT32_MAX, kGreater0);
+            if (pcOrder && m->late) draw(*m, true, 0, UINT32_MAX, kGreater0);
+        flush();
         if (bg) {
             glDepthMask(GL_TRUE);
             glClear(GL_DEPTH_BUFFER_BIT);  // scissored to the viewport
         }
+    }
+    g.items += items;
+    if (g.profOn) g.profScene += SDL_GetTicksNS() - prof0;
+    if (g.profOn && ++g.profFrames >= 60) {
+        std::println(stderr, "gl3 prof: scene {:.2f} ms  items {} -> draws {}", double(g.profScene) / 6e7, g.items / 60, drawCalls_);
+        g.profFrames = g.items = g.profScene = 0;
     }
     glBlendEquation(GL_FUNC_ADD);
     glDisable(GL_CULL_FACE);
